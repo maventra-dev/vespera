@@ -338,7 +338,7 @@
 
   function refreshTabState() {
     if (!activeTabId || !activeHost) return;
-    chrome.tabs.sendMessage(activeTabId, { type: "GET_STATE" }, (res) => {
+    chrome.tabs.sendMessage(activeTabId, { type: "GET_STATE" }, { frameId: 0 }, (res) => {
       if (chrome.runtime.lastError || !res) {
         needsReload = true;
         tabState = null;

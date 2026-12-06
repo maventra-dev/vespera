@@ -33,8 +33,8 @@ Most dark mode solutions on Chromium browsers force an uncomfortable compromise:
 | **Scroll & Interaction CPU** | **0%** (No DOM observer) | High (Continuous scan) | Low | 0% |
 | **Windows ClearType Sharpness** | **100% Native** | 100% Native | Blurry (Grayscale AA) | Native (Inconsistent contrast) |
 | **Live Sliders Without `filter:`** | **Yes (HSL / CSS Vars)** | Partial | No | No |
-| **Modern CSS (`oklch`, Variables, `@layer`)** | **Native Support** | Heavy | Washed Colors | Often Broken |
-| **Vector Graphics & Inline Styles** | **Native Support** | Slow | Inverted Hues | Often Broken |
+| **Modern CSS (`oklch`, Variables, `@layer`, `@container`, `@import`)** | **Native Support** | Heavy | Washed Colors | Often Broken |
+| **Shadow DOM, `<iframe>`, CSS-in-JS & Inline Styles** | **Universal Guard** | Slow | Inverted Hues | Often Broken |
 | **Per-Site Toggle & Auto-Skip Dark** | **Yes (`Alt+Shift+D`)** | Yes | Yes | None (Global only) |
 
 ---
@@ -56,7 +56,7 @@ Most dark mode solutions on Chromium browsers force an uncomfortable compromise:
 ## Installation
 
 ### Option A — From GitHub Releases (Recommended)
-1. Download **`vespera-v2.0.0-chrome-mv3.zip`** from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it to a folder.
+1. Download **`vespera-v2.1.0-chrome-mv3.zip`** (or latest) from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it to a folder.
 2. Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`).
 3. Enable **Developer mode** in the top-right corner.
 4. Click **Load unpacked** and select the extracted folder.
@@ -100,7 +100,7 @@ vespera/
 * **Hızlı Kısayol:** Herhangi bir sitede **`Alt + Shift + D`** kısayoluyla anında açıp kapatabilirsiniz.
 
 ### Kurulum
-1. [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) sayfasından **`vespera-v2.0.0-chrome-mv3.zip`** arşivini indirip bir klasöre çıkarın (veya `git clone` ile indirin).
+1. [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) sayfasından **`vespera-v2.1.0-chrome-mv3.zip`** arşivini indirip bir klasöre çıkarın (veya `git clone` ile indirin).
 2. Tarayıcıda `chrome://extensions` sayfasını açın ve sağ üstten **Geliştirici modu**nu etkinleştirin.
 3. Sol üstten **Paketsiz öğe yükle (Load unpacked)** butonuna tıklayıp klasörü seçin.
 

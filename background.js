@@ -2,8 +2,8 @@
 "use strict";
 
 const cssCache = new Map();
-const MAX_CACHE_ENTRIES = 80;
-const MAX_CSS_BYTES = 2_000_000;
+const MAX_CACHE_ENTRIES = 120;
+const MAX_CSS_BYTES = 8_000_000;
 
 function updateBadge(tabId, state) {
   if (!tabId) return;
@@ -26,13 +26,26 @@ function updateBadge(tabId, state) {
   }
 }
 
+async function fetchStylesheetText(url) {
+  const headers = { Accept: "text/css,*/*;q=0.1" };
+  try {
+    const res = await fetch(url, { credentials: "omit", cache: "default", headers });
+    if (res.ok) return await res.text();
+  } catch {
+    // Retry below with credentials included for cookie/CDN-gated assets
+  }
+  const retryRes = await fetch(url, { credentials: "include", cache: "default", headers });
+  if (!retryRes.ok) throw new Error("HTTP " + retryRes.status);
+  return await retryRes.text();
+}
+
 chrome.commands.onCommand.addListener((command) => {
   if (command !== "toggle-site") return;
 
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const tab = tabs && tabs[0];
     if (!tab || !tab.id) return;
-    chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_SITE" }, () => {
+    chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_SITE" }, { frameId: 0 }, () => {
       void chrome.runtime.lastError;
     });
   });
@@ -42,7 +55,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return;
 
   if (msg.type === "REPORT_STATE") {
-    if (sender && sender.tab && sender.tab.id) {
+    if (sender && sender.tab && sender.tab.id && (!sender.frameId || sender.frameId === 0)) {
       updateBadge(sender.tab.id, msg.state);
     }
     sendResponse({ ok: true });
@@ -61,10 +74,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
 
-    fetch(url, { credentials: "omit", cache: "force-cache" })
-      .then((res) => (res.ok ? res.text() : Promise.reject(new Error("HTTP " + res.status))))
+    fetchStylesheetText(url)
       .then((text) => {
-        if (text.length > MAX_CSS_BYTES) {
+        if (typeof text !== "string" || text.length > MAX_CSS_BYTES) {
           sendResponse({ ok: false });
           return;
         }
