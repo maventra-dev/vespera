@@ -56,7 +56,7 @@ Most dark mode solutions on Chromium browsers force an uncomfortable compromise:
 ## Installation
 
 ### Option A — From GitHub Releases (Recommended)
-1. Download **`vespera-v2.1.0-chrome-mv3.zip`** (or latest) from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it to a folder.
+1. Download **`vespera-v2.2.0-chrome-mv3.zip`** (or latest) from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it to a folder.
 2. Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`).
 3. Enable **Developer mode** in the top-right corner.
 4. Click **Load unpacked** and select the extracted folder.
@@ -100,7 +100,7 @@ vespera/
 * **Hızlı Kısayol:** Herhangi bir sitede **`Alt + Shift + D`** kısayoluyla anında açıp kapatabilirsiniz.
 
 ### Kurulum
-1. [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) sayfasından **`vespera-v2.1.0-chrome-mv3.zip`** arşivini indirip bir klasöre çıkarın (veya `git clone` ile indirin).
+1. [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) sayfasından **`vespera-v2.2.0-chrome-mv3.zip`** arşivini indirip bir klasöre çıkarın (veya `git clone` ile indirin).
 2. Tarayıcıda `chrome://extensions` sayfasını açın ve sağ üstten **Geliştirici modu**nu etkinleştirin.
 3. Sol üstten **Paketsiz öğe yükle (Load unpacked)** butonuna tıklayıp klasörü seçin.
 

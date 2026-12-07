@@ -2,26 +2,27 @@
 (() => {
   "use strict";
 
-  const SCHEMA_VERSION = 3;
+  const SCHEMA_VERSION = 4;
   const DEFAULT_LANG = (navigator.language || "").toLowerCase().startsWith("tr") ? "tr" : "en";
 
   const I18N = {
     tr: {
-      subTitle: "%100 ClearType · 0 Kasma",
+      subTitle: "Göz Dostu · %100 ClearType",
       scopeSite: "Sadece bu site",
       scopeGlobal: "Genel varsayılan",
       engineLabel: "Karartma Motoru",
       mSmartTitle: "Doğal Koyu",
-      mSmartDesc: "Antrasit · Net yazı",
+      mSmartDesc: "Yumuşak mat · Göz dostu",
       mOledTitle: "OLED Siyah",
-      mOledDesc: "Tam siyah · Net yazı",
+      mOledDesc: "Derin zemin · Yumuşak kart",
       mPaletteTitle: "Sade Palet",
       mPaletteDesc: "Statik CSS",
       mFilterTitle: "GPU Filtre",
       mFilterDesc: "WebGL / Yedek",
       bgToneLabel: "Zemin Tonu (Koyu ↔ Açık)",
-      fgToneLabel: "Yazı Parlaklığı (ClearType)",
-      warmthLabel: "Sıcaklık (Gece Göz Koruma)",
+      fgToneLabel: "Yazı Yumuşaklığı / Parlaklık",
+      warmthLabel: "Sıcaklık (Mavi Işık Kalkanı)",
+      dimImagesLabel: "Parlak ürün/sayfa görsellerini yumuşat",
       crispFontsLabel: "İnce harf yumuşatma (2K/4K ekranlar)",
       protectMediaLabel: "Görsel ve videoları koru (Filtre)",
       protectCanvasLabel: "Canvas ters çevirmeyi kapat (Filtre)",
@@ -40,27 +41,28 @@
       stSiteOff: "Bu site için kapatıldı",
       stNotWhitelisted: "Seçili siteler listesinde değil",
       stNativeDark: "Site zaten koyu (otomatik atlandı)",
-      stSmart: "Aktif · Doğal Koyu (%100 ClearType)",
+      stSmart: "Aktif · Doğal Koyu (Göz Dostu)",
       stOled: "Aktif · OLED Siyah (%100 ClearType)",
       stPalette: "Aktif · Sade Palet",
       stFilter: "Aktif · GPU Filtre"
     },
     en: {
-      subTitle: "100% ClearType · Zero Lag",
+      subTitle: "Eye Comfort · 100% ClearType",
       scopeSite: "This site only",
       scopeGlobal: "Global default",
       engineLabel: "Rendering Engine",
-      mSmartTitle: "Natural Slate",
-      mSmartDesc: "Charcoal · Crisp text",
+      mSmartTitle: "Natural Matte",
+      mSmartDesc: "Soft graphite · Eye care",
       mOledTitle: "OLED Pitch",
-      mOledDesc: "True black · Crisp text",
+      mOledDesc: "True dark · Elevated cards",
       mPaletteTitle: "Static Palette",
       mPaletteDesc: "Pure CSS",
       mFilterTitle: "GPU Invert",
       mFilterDesc: "WebGL / Fallback",
       bgToneLabel: "Surface Tone (Dark ↔ Soft)",
-      fgToneLabel: "Text Brightness (ClearType)",
-      warmthLabel: "Warmth (Night Eye Care)",
+      fgToneLabel: "Text Softness / Brightness",
+      warmthLabel: "Warmth (Blue-Light Shield)",
+      dimImagesLabel: "Soften bright product/page images",
       crispFontsLabel: "Subtle font smoothing (2K/4K HiDPI)",
       protectMediaLabel: "Preserve images & video (Filter)",
       protectCanvasLabel: "Skip canvas inversion (Filter)",
@@ -79,7 +81,7 @@
       stSiteOff: "Disabled for this site",
       stNotWhitelisted: "Not in enabled site list",
       stNativeDark: "Already dark (auto-skipped)",
-      stSmart: "Active · Natural Slate (ClearType)",
+      stSmart: "Active · Natural Matte (Eye Comfort)",
       stOled: "Active · OLED Pitch (ClearType)",
       stPalette: "Active · Static Palette",
       stFilter: "Active · GPU Invert"
@@ -95,8 +97,9 @@
     defaults: {
       mode: "smart",
       bgTone: 0,
-      fgTone: 90,
-      warmth: 0,
+      fgTone: 84,
+      warmth: 6,
+      dimImages: true,
       crispFonts: false,
       protectMedia: true,
       protectCanvas: false
@@ -134,6 +137,9 @@
     warmthLabel: document.getElementById("warmthLabel"),
     warmthRange: document.getElementById("warmthRange"),
     warmthVal: document.getElementById("warmthVal"),
+    dimImagesRow: document.getElementById("dimImagesRow"),
+    dimImagesLabel: document.getElementById("dimImagesLabel"),
+    dimImagesCheck: document.getElementById("dimImagesCheck"),
     crispFontsRow: document.getElementById("crispFontsRow"),
     crispFontsLabel: document.getElementById("crispFontsLabel"),
     crispFontsCheck: document.getElementById("crispFontsCheck"),
@@ -228,6 +234,7 @@
     els.bgToneLabel.textContent = tr.bgToneLabel;
     els.fgToneLabel.textContent = tr.fgToneLabel;
     els.warmthLabel.textContent = tr.warmthLabel;
+    els.dimImagesLabel.textContent = tr.dimImagesLabel;
     els.crispFontsLabel.textContent = tr.crispFontsLabel;
     els.protectMediaLabel.textContent = tr.protectMediaLabel;
     els.protectCanvasLabel.textContent = tr.protectCanvasLabel;
@@ -285,6 +292,7 @@
 
     const isFilterMode = s.mode === "filter";
     els.slidersPanel.style.display = isFilterMode ? "none" : "flex";
+    els.dimImagesRow.style.display = isFilterMode ? "none" : "flex";
     els.crispFontsRow.style.display = isFilterMode ? "none" : "flex";
     els.protectMediaRow.style.display = isFilterMode ? "flex" : "none";
     els.protectCanvasRow.style.display = isFilterMode ? "flex" : "none";
@@ -298,6 +306,7 @@
     els.warmthRange.value = String(s.warmth);
     els.warmthVal.textContent = `${s.warmth}%`;
 
+    els.dimImagesCheck.checked = s.dimImages !== false;
     els.crispFontsCheck.checked = Boolean(s.crispFonts);
     els.protectMediaCheck.checked = Boolean(s.protectMedia);
     els.protectCanvasCheck.checked = Boolean(s.protectCanvas);
@@ -406,6 +415,10 @@
     updateVisualPatch({ warmth: val });
   });
 
+  els.dimImagesCheck.addEventListener("change", () => {
+    updateVisualPatch({ dimImages: els.dimImagesCheck.checked });
+  });
+
   els.crispFontsCheck.addEventListener("change", () => {
     updateVisualPatch({ crispFonts: els.crispFontsCheck.checked });
   });
@@ -436,21 +449,6 @@
     }
   });
 
-  function sanitizeSite(s) {
-    const out = {};
-    if (typeof s.enabled === "boolean") out.enabled = s.enabled;
-    if (s.mode === "smart" || s.mode === "oled" || s.mode === "palette" || s.mode === "filter") {
-      out.mode = s.mode;
-    }
-    if (typeof s.bgTone === "number") out.bgTone = s.bgTone;
-    if (typeof s.fgTone === "number") out.fgTone = s.fgTone;
-    if (typeof s.warmth === "number") out.warmth = s.warmth;
-    if (typeof s.crispFonts === "boolean") out.crispFonts = s.crispFonts;
-    if (typeof s.protectMedia === "boolean") out.protectMedia = s.protectMedia;
-    if (typeof s.protectCanvas === "boolean") out.protectCanvas = s.protectCanvas;
-    return out;
-  }
-
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const tab = tabs && tabs[0];
     if (tab && isWebUrl(tab.url)) {
@@ -465,12 +463,13 @@
     chrome.storage.local.get(null, (stored) => {
       const raw = stored && Object.keys(stored).length ? stored : DEFAULTS;
       if ((raw.schemaVersion || 1) < SCHEMA_VERSION) {
+        // Migrate to v4 eye-comfort defaults while preserving manual per-site enabled/disabled toggles
         const cleanedSites = {};
         for (const [host, s] of Object.entries(raw.sites || {})) {
           if (!s || typeof s !== "object") continue;
-          const next = sanitizeSite(s);
-          if (next.mode === "filter") next.mode = "smart";
-          cleanedSites[host] = next;
+          if (typeof s.enabled === "boolean") {
+            cleanedSites[host] = { enabled: s.enabled };
+          }
         }
         config = {
           ...DEFAULTS,
