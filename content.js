@@ -1,12 +1,7 @@
-// content.js — Vespera Universal Eye-Comfort Dark Mode Engine
+// content.js — Vespera v2.3 Ultra-Low-RAM & Eye-Comfort Universal Engine
 (() => {
   "use strict";
 
-  const CORE_STYLE_ID = "zld-style-core";
-  const SMART_STYLE_ID = "zld-style-smart";
-  const GUARD_STYLE_ID = "zld-style-guard";
-  const CACHE_KEY = "zld_fast_cache_v5";
-  const SCHEMA_VERSION = 4;
   const IS_TOP_FRAME = (() => {
     try {
       return window.self === window.top;
@@ -15,7 +10,7 @@
     }
   })();
 
-  // Zero-allocation early exit for invisible ad, pixel, and telemetry subframes
+  // Zero-allocation immediate bailout on invisible ad, pixel, and telemetry subframes
   if (!IS_TOP_FRAME) {
     const subHost = location.hostname || "";
     if (/(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|googletagmanager\.com|google-analytics\.com|googleadservices\.com|criteo\.(?:com|net)|taboola\.com|outbrain\.com|hotjar\.com|clarity\.ms|facebook\.net|connect\.facebook\.com|tiktokw\.us|adjust\.com|appsflyer\.com)$/i.test(subHost)) {
@@ -27,9 +22,16 @@
         return;
       }
     } catch {
-      // Cross-origin frameElement access restricted — continue normally
+      // Cross-origin frameElement restricted — continue
     }
   }
+
+  const CORE_STYLE_ID = "zld-style-core";
+  const SMART_STYLE_ID = "zld-style-smart";
+  const ICON_STYLE_ID = "zld-style-icons";
+  const GUARD_STYLE_ID = "zld-style-guard";
+  const CACHE_KEY = "zld_fast_cache_v6";
+  const SCHEMA_VERSION = 5;
 
   function resolveEffectiveHost() {
     if (IS_TOP_FRAME && location.hostname) return location.hostname;
@@ -61,15 +63,15 @@
   const DEFAULTS = {
     schemaVersion: SCHEMA_VERSION,
     globalEnabled: true,
-    listMode: "all", // "all" | "whitelist"
+    listMode: "all",
     autoSkipDark: true,
     defaults: {
-      mode: "smart",     // "smart" (Natural Matte) | "oled" | "palette" | "filter"
+      mode: "smart",     // "smart" (Calm Matte Slate) | "oled" | "palette" | "filter"
       bgTone: 0,         // -15 .. +15 — 0 CSS filter on root!
-      fgTone: 84,        // 72 .. 96 (%) — 84% (~10.2:1) prevents halation & eye strain!
-      warmth: 6,         // 0 .. 35 (%) — 6% neutralizes harsh 460nm blue spike!
-      dimImages: true,   // softens blinding #ffffff product/article photos (0 text filter!)
-      crispFonts: false, // optional HiDPI antialiased hint
+      fgTone: 79,        // 70 .. 94 (%) — 79% (~7.3:1) eliminates halation day & night!
+      warmth: 5,         // 0 .. 35 (%) — gentle blue-light balance
+      dimImages: true,   // softens glaring #ffffff studio photos (0 text filter!)
+      crispFonts: false,
       protectMedia: true,
       protectCanvas: false
     },
@@ -83,64 +85,55 @@
   let smartEngineActive = false;
   let docObserver = null;
   let rebuildTimer = null;
-  let guardFrameId = null;
-  let guardIdleId = null;
+  let inlineScanTimer = null;
   let lastKnownSheetCount = 0;
 
   const colorParseCache = new Map();
   const sheetRewriteCache = new WeakMap();
-  const remoteSheetCache = new Map();      // url -> CSSStyleSheet (capped)
-  const remoteImportDeps = new Map();      // url -> string[] imported child urls
-  const remoteFetchedUrls = new Set();     // url set only (0 duplicate CSS strings in RAM!)
+
+  // Memory-lean remote CSS storage: stores ONLY extracted vars + rewritten output string,
+  // releasing temporary Blink CSSStyleSheet objects immediately so 0 duplicate C++ sheets remain in RAM!
+  const remoteSheetData = new Map();       // url -> { rootVars, scopedVars, deps, rawCssLen, varSig, css }
+  const remoteRawTemp = new Map();         // url -> strippedCss (evicted right after compile; re-fetched from SW LRU on slider drag)
   const remoteCssPending = new Set();
 
-  // Tier-2 Zero-Lag Guard state (never mutates el.style, WeakRef-safe!)
-  const guardEntries = new Map();          // sig -> { id, rawBg, rawBgRole, rawBgImg, rawFg, rawBd }
+  // External SVG background-image & <img> SVG rescue (0 filter: invert hue corruption!)
+  const svgDataUriCache = new Map();       // `${svgUrl}|${fgHex}` -> rewritten data:image/svg+xml URI | null
+  const svgPendingUrls = new Set();
+  const pendingCssSvgRules = new Map();    // `${sel}\x1f${prop}` -> { sel, prop, svgUrl, imp }
+
+  // Lightweight inline [style] / [bgcolor] pooled guard (never touches el.style, 0 full-DOM walks!)
+  const guardEntries = new Map();
   let guardSeq = 0;
   let lastGuardPaletteKey = "";
-  let inspectedElements = new WeakSet();
-  const pendingScanRoots = new Set();
+
   const observedShadows = new WeakSet();
-  let trackedShadowRefs = [];              // WeakRef<ShadowRoot>[] — never pins detached DOM!
+  let trackedShadowRefs = [];
   let latestVarMap = new Map();
   let probeCtx = null;
-  let svgImgProbeCanvas = null;
-  let svgImgProbeCtx = null;
-
-  const SKIP_SCAN_TAGS = new Set([
-    "SCRIPT", "STYLE", "LINK", "META", "HEAD", "TITLE", "BASE", "NOSCRIPT", "TEMPLATE",
-    "VIDEO", "AUDIO", "PICTURE", "SOURCE", "TRACK", "CANVAS", "IFRAME", "OBJECT",
-    "EMBED", "MAP", "AREA", "BR", "WBR", "PARAM"
-  ]);
-
-  const SVG_SHAPE_TAGS = new Set([
-    "PATH", "G", "POLYGON", "POLYLINE", "RECT", "CIRCLE", "ELLIPSE", "LINE", "TEXT", "TSPAN"
-  ]);
-
-  const FORM_CONTROL_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "BUTTON", "TD", "TH", "OPTION", "OPTGROUP"]);
 
   // Base CSS — Zero `filter:` on <html> in smart / oled / palette modes -> 100% ClearType!
   const CORE_CSS = `
 html[data-zld="smart"],
 html[data-zld="oled"] {
   color-scheme: dark;
-  background-color: var(--zld-surface-base, #1a1b1e);
+  background-color: var(--zld-surface-base, #1f2228);
 }
 :where(html[data-zld="smart"]),
 :where(html[data-zld="smart"] body),
 :where(html[data-zld="oled"]),
 :where(html[data-zld="oled"] body) {
-  background-color: var(--zld-surface-base, #1a1b1e);
-  color: var(--zld-fg-primary, #d6d7da);
+  background-color: var(--zld-surface-base, #1f2228);
+  color: var(--zld-fg-primary, #c5cad3);
 }
 :where(html[data-zld="smart"], html[data-zld="oled"]) :where(
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="image"]):not([type="button"]):not([type="submit"]):not([type="reset"]),
   textarea,
   select
 ) {
-  background-color: var(--zld-surface-subtle, #2a2d32);
-  color: var(--zld-fg-primary, #d6d7da);
-  border-color: var(--zld-border, #2f3239);
+  background-color: var(--zld-surface-well, #23272e);
+  color: var(--zld-fg-primary, #c5cad3);
+  border-color: var(--zld-border, #363b44);
 }
 html[data-zld="smart"] input:-webkit-autofill,
 html[data-zld="smart"] input:-webkit-autofill:hover,
@@ -152,9 +145,9 @@ html[data-zld="oled"] input:-webkit-autofill:hover,
 html[data-zld="oled"] input:-webkit-autofill:focus,
 html[data-zld="oled"] textarea:-webkit-autofill,
 html[data-zld="oled"] select:-webkit-autofill {
-  -webkit-box-shadow: 0 0 0 1000px var(--zld-surface-subtle, #2a2d32) inset !important;
-  -webkit-text-fill-color: var(--zld-fg-primary, #d6d7da) !important;
-  caret-color: var(--zld-fg-primary, #d6d7da) !important;
+  -webkit-box-shadow: 0 0 0 1000px var(--zld-surface-well, #23272e) inset !important;
+  -webkit-text-fill-color: var(--zld-fg-primary, #c5cad3) !important;
+  caret-color: var(--zld-fg-primary, #c5cad3) !important;
 }
 html[data-zld-crisp="1"] body {
   -webkit-font-smoothing: antialiased;
@@ -163,116 +156,124 @@ html[data-zld-crisp="1"] body {
 html[data-zld="smart"] ::selection,
 html[data-zld="oled"] ::selection,
 html[data-zld="palette"] ::selection {
-  background-color: rgba(74, 144, 226, 0.34);
-  color: #f2f4f8;
+  background-color: rgba(88, 154, 230, 0.32);
+  color: #eef1f6;
 }
 html[data-zld="smart"] ::placeholder,
 html[data-zld="oled"] ::placeholder,
 html[data-zld="palette"] ::placeholder {
-  color: var(--zld-fg-muted, #989ca5) !important;
-  opacity: 0.85;
+  color: var(--zld-fg-muted, #8e95a2) !important;
+  opacity: 0.88;
 }
 
-/* Eye-comfort anti-glare photo softening (only on bitmap <img>, 0 filter on text -> 100% ClearType!) */
-html[data-zld="smart"][data-zld-dim="1"] img:not([src$=".svg" i]):not([src*=".svg?" i]):not([data-zld-svglogo]),
-html[data-zld="oled"][data-zld-dim="1"] img:not([src$=".svg" i]):not([src*=".svg?" i]):not([data-zld-svglogo]) {
-  filter: brightness(0.86) contrast(1.02);
+/* Soft anti-glare photo dimming (only bitmap <img>, 0 filter on text -> 100% ClearType!) */
+html[data-zld="smart"][data-zld-dim="1"] img:not([src$=".svg" i]):not([src*=".svg?" i]):not([src^="data:image/svg" i]),
+html[data-zld="oled"][data-zld-dim="1"] img:not([src$=".svg" i]):not([src*=".svg?" i]):not([src^="data:image/svg" i]) {
+  filter: brightness(0.85) contrast(1.01);
   transition: filter 0.18s ease;
 }
 html[data-zld="smart"][data-zld-dim="1"] :is(img:hover, a:hover img),
 html[data-zld="oled"][data-zld-dim="1"] :is(img:hover, a:hover img) {
-  filter: brightness(0.98) contrast(1.01);
+  filter: brightness(0.97) contrast(1.01);
 }
 
-/* Rescued dark monochrome inline SVG shapes & SVG wordmark logos */
-html[data-zld="smart"] [data-zld-svgf],
-html[data-zld="oled"] [data-zld-svgf] {
-  fill: var(--zld-fg-primary, #d6d7da) !important;
+/* Universal Pure-CSS SVG & <svg><use href="#sprite"> Icon Rescue (0 JS / 0 RAM!) */
+:where(html[data-zld="smart"], html[data-zld="oled"]) :where(svg:not([fill])) {
+  fill: currentColor;
 }
-html[data-zld="smart"] [data-zld-svgs],
-html[data-zld="oled"] [data-zld-svgs] {
-  stroke: var(--zld-fg-primary, #d6d7da) !important;
-}
-html[data-zld="smart"] img[data-zld-svglogo="1"],
-html[data-zld="oled"] img[data-zld-svglogo="1"] {
-  filter: invert(0.88) hue-rotate(180deg) !important;
-}
-
-/* Vector graphics: SVG text labels & light gridlines */
-html[data-zld="smart"] svg :is(text, tspan):is(
-  :not([fill]),
+html[data-zld="smart"] svg :is(path, g, polygon, polyline, circle, ellipse, rect, use, text, tspan):is(
   [fill="#000" i], [fill="#000000" i], [fill="black" i],
-  [fill="#111" i], [fill="#111827" i], [fill="#1f2937" i], [fill="#0f172a" i],
-  [fill="#222" i], [fill="#231f20" i], [fill="#333" i], [fill="#333333" i], [fill="#374151" i], [fill="#334155" i],
-  [fill^="rgb(0,"], [fill^="rgb(15,"], [fill^="rgb(17,"], [fill^="rgb(31,"], [fill^="rgb(35,"], [fill^="rgb(51,"], [fill^="rgb(55,"]
+  [fill="#111" i], [fill="#111111" i], [fill="#111827" i], [fill="#0f172a" i],
+  [fill="#1a1a1a" i], [fill="#1b1b1b" i], [fill="#1c1c1c" i], [fill="#1e1e1e" i], [fill="#1f1f1f" i], [fill="#1f2937" i],
+  [fill="#202020" i], [fill="#212121" i], [fill="#222" i], [fill="#222222" i], [fill="#231f20" i], [fill="#242424" i], [fill="#282828" i], [fill="#2b2b2b" i],
+  [fill="#333" i], [fill="#333333" i], [fill="#374151" i], [fill="#334155" i], [fill="#3c3c3c" i], [fill="#404040" i], [fill="#444" i], [fill="#484848" i],
+  [fill^="rgb(0,"], [fill^="rgb(17,"], [fill^="rgb(26,"], [fill^="rgb(31,"], [fill^="rgb(33,"], [fill^="rgb(34,"], [fill^="rgb(35,"], [fill^="rgb(51,"]
 ),
-html[data-zld="oled"] svg :is(text, tspan):is(
-  :not([fill]),
+html[data-zld="oled"] svg :is(path, g, polygon, polyline, circle, ellipse, rect, use, text, tspan):is(
   [fill="#000" i], [fill="#000000" i], [fill="black" i],
-  [fill="#111" i], [fill="#111827" i], [fill="#1f2937" i], [fill="#0f172a" i],
-  [fill="#222" i], [fill="#231f20" i], [fill="#333" i], [fill="#333333" i], [fill="#374151" i], [fill="#334155" i],
-  [fill^="rgb(0,"], [fill^="rgb(15,"], [fill^="rgb(17,"], [fill^="rgb(31,"], [fill^="rgb(35,"], [fill^="rgb(51,"], [fill^="rgb(55,"]
+  [fill="#111" i], [fill="#111111" i], [fill="#111827" i], [fill="#0f172a" i],
+  [fill="#1a1a1a" i], [fill="#1b1b1b" i], [fill="#1c1c1c" i], [fill="#1e1e1e" i], [fill="#1f1f1f" i], [fill="#1f2937" i],
+  [fill="#202020" i], [fill="#212121" i], [fill="#222" i], [fill="#222222" i], [fill="#231f20" i], [fill="#242424" i], [fill="#282828" i], [fill="#2b2b2b" i],
+  [fill="#333" i], [fill="#333333" i], [fill="#374151" i], [fill="#334155" i], [fill="#3c3c3c" i], [fill="#404040" i], [fill="#444" i], [fill="#484848" i],
+  [fill^="rgb(0,"], [fill^="rgb(17,"], [fill^="rgb(26,"], [fill^="rgb(31,"], [fill^="rgb(33,"], [fill^="rgb(34,"], [fill^="rgb(35,"], [fill^="rgb(51,"]
 ) {
-  fill: var(--zld-fg-primary, #d6d7da) !important;
+  fill: var(--zld-fg-primary, #c5cad3) !important;
+}
+
+html[data-zld="smart"] svg :is(path, g, polygon, polyline, circle, ellipse, rect, line, use):is(
+  [stroke="#000" i], [stroke="#000000" i], [stroke="black" i],
+  [stroke="#111" i], [stroke="#111111" i], [stroke="#111827" i], [stroke="#0f172a" i],
+  [stroke="#1a1a1a" i], [stroke="#1b1b1b" i], [stroke="#1e1e1e" i], [stroke="#1f1f1f" i], [stroke="#1f2937" i],
+  [stroke="#202020" i], [stroke="#212121" i], [stroke="#222" i], [stroke="#222222" i], [stroke="#231f20" i], [stroke="#2b2b2b" i],
+  [stroke="#333" i], [stroke="#333333" i], [stroke="#374151" i], [stroke="#3c3c3c" i], [stroke="#444" i], [stroke="#484848" i], [stroke="#555" i],
+  [stroke^="rgb(0,"], [stroke^="rgb(17,"], [stroke^="rgb(26,"], [stroke^="rgb(31,"], [stroke^="rgb(33,"], [stroke^="rgb(34,"], [stroke^="rgb(35,"], [stroke^="rgb(51,"]
+),
+html[data-zld="oled"] svg :is(path, g, polygon, polyline, circle, ellipse, rect, line, use):is(
+  [stroke="#000" i], [stroke="#000000" i], [stroke="black" i],
+  [stroke="#111" i], [stroke="#111111" i], [stroke="#111827" i], [stroke="#0f172a" i],
+  [stroke="#1a1a1a" i], [stroke="#1b1b1b" i], [stroke="#1e1e1e" i], [stroke="#1f1f1f" i], [stroke="#1f2937" i],
+  [stroke="#202020" i], [stroke="#212121" i], [stroke="#222" i], [stroke="#222222" i], [stroke="#231f20" i], [stroke="#2b2b2b" i],
+  [stroke="#333" i], [stroke="#333333" i], [stroke="#374151" i], [stroke="#3c3c3c" i], [stroke="#444" i], [stroke="#484848" i], [stroke="#555" i],
+  [stroke^="rgb(0,"], [stroke^="rgb(17,"], [stroke^="rgb(26,"], [stroke^="rgb(31,"], [stroke^="rgb(33,"], [stroke^="rgb(34,"], [stroke^="rgb(35,"], [stroke^="rgb(51,"]
+) {
+  stroke: var(--zld-fg-primary, #c5cad3) !important;
 }
 
 html[data-zld="smart"] svg :is(text, tspan):is(
   [fill="#4b5563" i], [fill="#475569" i], [fill="#666" i], [fill="#666666" i],
-  [fill="#6b7280" i], [fill="#64748b" i], [fill="#71717a" i], [fill="#808080" i], [fill="#888" i],
-  [fill^="rgb(75,"], [fill^="rgb(100,"], [fill^="rgb(102,"], [fill^="rgb(107,"], [fill^="rgb(113,"]
+  [fill="#6b7280" i], [fill="#64748b" i], [fill="#71717a" i], [fill="#808080" i], [fill="#888" i]
 ),
 html[data-zld="oled"] svg :is(text, tspan):is(
   [fill="#4b5563" i], [fill="#475569" i], [fill="#666" i], [fill="#666666" i],
-  [fill="#6b7280" i], [fill="#64748b" i], [fill="#71717a" i], [fill="#808080" i], [fill="#888" i],
-  [fill^="rgb(75,"], [fill^="rgb(100,"], [fill^="rgb(102,"], [fill^="rgb(107,"], [fill^="rgb(113,"]
+  [fill="#6b7280" i], [fill="#64748b" i], [fill="#71717a" i], [fill="#808080" i], [fill="#888" i]
 ) {
-  fill: var(--zld-fg-muted, #989ca5) !important;
+  fill: var(--zld-fg-muted, #9299a6) !important;
 }
 
 html[data-zld="smart"] svg :is(line, path):is([stroke="#ccc" i], [stroke="#cccccc" i], [stroke="#ddd" i], [stroke="#e5e7eb" i], [stroke="#e2e8f0" i], [stroke="#f3f4f6" i], [stroke="#f1f5f9" i], [stroke="#ebebeb" i]),
 html[data-zld="oled"] svg :is(line, path):is([stroke="#ccc" i], [stroke="#cccccc" i], [stroke="#ddd" i], [stroke="#e5e7eb" i], [stroke="#e2e8f0" i], [stroke="#f3f4f6" i], [stroke="#f1f5f9" i], [stroke="#ebebeb" i]) {
-  stroke: var(--zld-border, #2f3239) !important;
+  stroke: var(--zld-border, #363b44) !important;
 }
 
 /* Mode 3: Sade Palet (Static CSS, Zero filter, 100% ClearType) */
 html[data-zld="palette"] {
   color-scheme: dark !important;
-  background-color: var(--zld-surface-base, #1a1b1e) !important;
+  background-color: var(--zld-surface-base, #1f2228) !important;
   min-height: 100vh !important;
 }
 html[data-zld="palette"] body {
-  background-color: var(--zld-surface-base, #1a1b1e) !important;
-  color: var(--zld-fg-primary, #d6d7da) !important;
+  background-color: var(--zld-surface-base, #1f2228) !important;
+  color: var(--zld-fg-primary, #c5cad3) !important;
 }
 html[data-zld="palette"] :where(section, main, article, aside, header, footer, nav, dialog, table, thead, tbody, tfoot, tr, th, td, blockquote, pre, code, div, ul, ol, li, dl, form, fieldset) {
-  background-color: var(--zld-surface-elevated, #232529) !important;
-  color: var(--zld-fg-primary, #d6d7da) !important;
-  border-color: var(--zld-border, #2f3239) !important;
+  background-color: var(--zld-surface-elevated, #272b33) !important;
+  color: var(--zld-fg-primary, #c5cad3) !important;
+  border-color: var(--zld-border, #363b44) !important;
 }
 html[data-zld="palette"] :where(p, span, h1, h2, h3, h4, h5, h6, li, dt, dd, label, caption, legend, strong, em, small, b) {
-  color: var(--zld-fg-primary, #d6d7da) !important;
+  color: var(--zld-fg-primary, #c5cad3) !important;
 }
 html[data-zld="palette"] a {
   color: #79aef2 !important;
 }
 html[data-zld="palette"] a:visited {
-  color: #b09cf0 !important;
+  color: #ae9bf0 !important;
 }
 html[data-zld="palette"] :where(input, textarea, select, button) {
-  background-color: var(--zld-surface-subtle, #2a2d32) !important;
-  color: var(--zld-fg-primary, #d6d7da) !important;
-  border-color: var(--zld-border, #363a42) !important;
+  background-color: var(--zld-surface-well, #23272e) !important;
+  color: var(--zld-fg-primary, #c5cad3) !important;
+  border-color: var(--zld-border, #3a3f49) !important;
 }
 html[data-zld="palette"] th {
-  background-color: var(--zld-surface-subtle, #282b30) !important;
+  background-color: var(--zld-surface-well, #23272e) !important;
 }
 
-/* Mode 4: GPU Filter fallback (only for WebGL / Canvas-heavy legacy sites) */
+/* Mode 4: GPU Filter fallback */
 html[data-zld="filter"] {
   background-color: #ffffff !important;
   min-height: 100vh !important;
   color-scheme: light !important;
-  filter: invert(0.90) hue-rotate(180deg) !important;
+  filter: invert(0.89) hue-rotate(180deg) !important;
 }
 html[data-zld="filter"]:has(:fullscreen) {
   filter: none !important;
@@ -295,7 +296,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 }
 `;
 
-  // ---------- Color Math, Perceptual Luminance & Eye-Comfort Calibration ----------
+  // ---------- Color Math, True RGB Chroma & Monotonic Elevation ----------
 
   function clamp(v, lo, hi) {
     return v < lo ? lo : v > hi ? hi : v;
@@ -315,14 +316,14 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     const max = Math.max(r, g, b);
     const min = Math.min(r, g, b);
     const l = (max + min) / 2;
-    if (max === min) return [0, 0, l];
-    const d = max - min;
+    if (max === min) return [0, 0, l, 0];
+    const d = max - min; // True RGB chroma (0..1) — immune to HSL near-white saturation explosion!
     const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
     let h;
     if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
     else if (max === g) h = (b - r) / d + 2;
     else h = (r - g) / d + 4;
-    return [h / 6, s, l];
+    return [h / 6, s, l, d];
   }
 
   function hslToRgb(h, s, l) {
@@ -347,6 +348,11 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     ];
   }
 
+  function rgbToHex(r, g, b) {
+    const hex = (n) => clamp(Math.round(n), 0, 255).toString(16).padStart(2, "0");
+    return `#${hex(r)}${hex(g)}${hex(b)}`;
+  }
+
   function hashFnv1a(str, seed = 0x811c9dc5) {
     let h = seed >>> 0;
     for (let i = 0; i < str.length; i++) {
@@ -358,36 +364,36 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
   function computePaletteTokens(settings) {
     const isOled = settings.mode === "oled";
-    const bgShift = clamp(Number(settings.bgTone ?? 0), -15, 15) / 250; // -0.06 .. +0.06
-    const rawFg = clamp(Number(settings.fgTone ?? 84), 72, 96) / 100;   // 0.72 .. 0.96
-    // Prevent halation on OLED canvas unless user explicitly drags brightness high
-    const fgTop = isOled && rawFg <= 0.86 ? Math.min(rawFg, 0.83) : rawFg;
-    const warmth = clamp(Number(settings.warmth ?? 6), 0, 35) / 100;    // 0 .. 0.35
+    const bgShift = clamp(Number(settings.bgTone ?? 0), -15, 15) / 260;
+    const rawFg = clamp(Number(settings.fgTone ?? 79), 70, 94) / 100;
+    const fgTop = isOled && rawFg <= 0.84 ? Math.min(rawFg, 0.80) : rawFg;
+    const warmth = clamp(Number(settings.warmth ?? 5), 0, 35) / 100;
 
-    // Low-saturation warm-balanced neutral graphite (cuts harsh 460nm blue light without yellowing)
-    let neutralHue = 220 / 360;
-    let neutralSat = isOled ? 0.045 : 0.055;
+    // Unified GitHub-Dimmed / Darcula calm neutral slate (zero bruised-rainbow tinting!)
+    let neutralHue = 218 / 360;
+    let neutralSat = isOled ? 0.05 : 0.08;
     if (warmth > 0.08) {
       const wFactor = clamp((warmth - 0.08) / 0.27, 0, 1);
-      neutralHue = ((220 * (1 - wFactor * 0.85) + 38 * (wFactor * 0.85) + 360) % 360) / 360;
-      neutralSat = clamp(0.04 + wFactor * 0.12, 0.04, 0.16);
+      neutralHue = ((218 * (1 - wFactor * 0.84) + 38 * (wFactor * 0.84) + 360) % 360) / 360;
+      neutralSat = clamp(0.05 + wFactor * 0.11, 0.05, 0.15);
     } else if (warmth > 0.02) {
-      neutralSat = 0.038; // pure calm graphite (#1a1b1e / #232529)
+      neutralSat = isOled ? 0.045 : 0.065;
     }
 
-    // 4-Level Surface Elevation Hierarchy:
-    // Canvas (#1a1b1e) < Card/Header (#232529) < Input/Well (#2a2d32) < Control/Hover (#32363d)
+    // Daytime- & Nighttime-comfortable base floor (~13.2% #1f2228 in smart, ~4.2% #0a0b0d in oled)
     const baseFloor = isOled
-      ? clamp(0.038 + bgShift * 0.65, 0.0, 0.10)
-      : clamp(0.106 + bgShift, 0.048, 0.175);
-    const elevL = clamp(baseFloor + (isOled ? 0.048 : 0.036), 0.055, 0.22);
-    const subtleL = clamp(baseFloor + (isOled ? 0.080 : 0.064), 0.085, 0.25);
-    const borderL = clamp(elevL + 0.052, 0.125, 0.28);
+      ? clamp(0.042 + bgShift * 0.65, 0.0, 0.10)
+      : clamp(0.132 + bgShift, 0.065, 0.20);
+    // Recessed wells / wrappers (#22262c) < Elevated white cards (#282c34)
+    const wellL = clamp(baseFloor + (isOled ? 0.024 : 0.016), 0.04, 0.22);
+    const elevL = clamp(baseFloor + (isOled ? 0.052 : 0.042), 0.065, 0.25);
+    const borderL = clamp(elevL + 0.052, 0.135, 0.30);
 
-    const fgHue = warmth > 0.04 ? 40 / 360 : 220 / 360;
-    const fgSat = warmth > 0.08 ? clamp((warmth - 0.04) * 0.32, 0.04, 0.14) : 0.032;
-    const mutedL = clamp(fgTop - 0.19, 0.52, 0.72);
+    const fgHue = warmth > 0.06 ? 40 / 360 : 216 / 360;
+    const fgSat = warmth > 0.08 ? clamp((warmth - 0.04) * 0.28, 0.04, 0.13) : 0.07;
+    const mutedL = clamp(fgTop - 0.18, 0.50, 0.70);
 
+    const [fgR, fgG, fgB] = hslToRgb(fgHue, fgSat, fgTop);
     const toCssRgb = (h, s, l) => {
       const [r, g, b] = hslToRgb(h, s, l);
       return `rgb(${r}, ${g}, ${b})`;
@@ -396,8 +402,8 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return {
       isOled,
       baseFloor,
+      wellL,
       elevL,
-      subtleL,
       borderL,
       fgTop,
       warmth,
@@ -405,12 +411,13 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       neutralSat,
       fgHue,
       fgSat,
+      fgHex: rgbToHex(fgR, fgG, fgB),
       surfaceBase: toCssRgb(neutralHue, neutralSat, baseFloor),
+      surfaceWell: toCssRgb(neutralHue, neutralSat, wellL),
       surfaceElevated: toCssRgb(neutralHue, neutralSat, elevL),
-      surfaceSubtle: toCssRgb(neutralHue, neutralSat, subtleL),
       border: toCssRgb(neutralHue, neutralSat, borderL),
-      fgPrimary: toCssRgb(fgHue, fgSat, fgTop),
-      fgMuted: toCssRgb(fgHue, fgSat * 0.8, mutedL),
+      fgPrimary: `rgb(${fgR}, ${fgG}, ${fgB})`,
+      fgMuted: toCssRgb(fgHue, fgSat * 0.75, mutedL),
       cacheKey: `${settings.mode}|${settings.bgTone}|${settings.fgTone}|${settings.warmth}`
     };
   }
@@ -568,7 +575,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       }
     }
 
-    if (colorParseCache.size > 800) colorParseCache.clear();
+    if (colorParseCache.size > 700) colorParseCache.clear();
     colorParseCache.set(str, result);
     return result;
   }
@@ -591,55 +598,57 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       return preserveCascade ? "transparent" : null;
     }
 
-    const [h, s, l] = rgbToHsl(c.r, c.g, c.b);
+    const [h, s, l, chroma] = rgbToHsl(c.r, c.g, c.b);
     const lum = relativeLuminance(c.r, c.g, c.b);
 
     if (role === "bg" || role === "bg-canvas") {
-      // Calm overly neon solid badges (e.g. #0bc15c bright emerald) while preserving rich dark/brand buttons
-      if (lum < 0.20 || (lum < 0.35 && s <= 0.60)) {
+      // Preserve dark surfaces and saturated brand buttons (purple, blue, dark charcoal)
+      if (lum < 0.20 || (lum < 0.35 && chroma <= 0.45)) {
         return preserveCascade ? formatRgb(c.r, c.g, c.b, c.a, c.alphaExpr) : null;
       }
-      if (lum < 0.42 && s > 0.60) {
-        const [r, g, b] = hslToRgb(h, Math.min(s, 0.66), Math.min(l, 0.31));
+      // Calm overly neon solid badges (e.g. #0bc15c emerald)
+      if (lum < 0.42 && chroma > 0.45) {
+        const [r, g, b] = hslToRgb(h, Math.min(s, 0.58), Math.min(l, 0.30));
         return formatRgb(r, g, b, c.a, c.alphaExpr);
       }
 
-      let newH = h;
-      let newS = s;
+      let newH = tokens.neutralHue;
+      let newS = tokens.neutralSat;
       let newL;
 
-      if (s < 0.08) {
-        newH = tokens.neutralHue;
-        newS = tokens.neutralSat;
+      // CRITICAL FIX: Use true RGB chroma (`chroma < 0.11`, i.e. < 28 RGB spread) instead of HSL `s`!
+      // Prevents off-white grays (#eff1f6, #f5f4f0, #f0f5fa, #f6f5f9) from turning brown/teal/purple!
+      if (chroma < 0.11) {
         if (role === "bg-canvas") {
-          // Grounded page canvas (#1a1b1e in smart, #090a0c in oled)
-          newL = tokens.baseFloor + Math.max(0, 1 - lum) * 0.04;
-        } else if (lum >= 0.96) {
-          // Pure white component surfaces (cards, headers, sidebars, modals) -> Elevated (#232529 / #14161a)
+          // Grounded page canvas (#1f2228 in smart, #0a0b0d in oled)
+          newL = tokens.baseFloor;
+        } else if (lum >= 0.985) {
+          // Pure white foreground cards, headers, modals & buttons -> Elevated (#282c34)
           newL = tokens.elevL;
-        } else if (lum >= 0.82) {
-          // Off-white / light-gray wells, search inputs, filter pills (#f3f4f6..#fafafa) -> Subtle (#2a2d32)
-          const t = (0.96 - lum) / 0.14; // 0 .. 1
-          newL = tokens.elevL + 0.014 + t * (tokens.subtleL - tokens.elevL);
+        } else if (lum >= 0.78) {
+          // Monotonic curve: #eff1f6 / #f3f4f6 wrappers & recessed search inputs stay DARKER (#21252b..#262a31) than #ffffff cards (#282c34)!
+          const t = (lum - 0.78) / 0.205; // 0 .. 1
+          newL = tokens.wellL + t * (tokens.elevL - tokens.wellL - 0.008);
         } else {
-          // Mid-light gray hover states, chips & inactive switch tracks (#d4d4d8..#e5e7eb)
-          newL = tokens.subtleL + 0.024 + (0.82 - lum) * 0.095;
+          // Mid-light controls, chips, hover states & inactive switch tracks (#d1d5db..#e5e7eb)
+          newL = tokens.elevL + 0.028 + (0.78 - lum) * 0.08;
         }
       } else {
-        // Pastel / semantic / bright-tinted surfaces -> calm low-glare dark tint
-        newS = clamp(s * 0.46 + 0.06, 0.10, 0.34);
-        newL = clamp(tokens.elevL + 0.015 + (1 - lum) * 0.09, 0.13, 0.24);
+        // Genuine colored pastel alerts (mint #edf9ed, rose #fdebf7, yellow #fff8c5) -> ultra-subtle calm 10%..18% tint!
+        newH = h;
+        newS = clamp(chroma * 0.45 + 0.07, 0.08, 0.20);
+        newL = clamp(tokens.elevL + 0.006, 0.09, 0.23);
       }
 
-      const [r, g, b] = hslToRgb(newH, newS, clamp(newL, 0.0, 0.29));
+      const [r, g, b] = hslToRgb(newH, newS, clamp(newL, 0.0, 0.30));
       return formatRgb(r, g, b, c.a, c.alphaExpr);
     }
 
     if (role === "fg") {
       if (lum > 0.40) {
-        // Soften overly neon colored accents on dark backgrounds to prevent optical vibration
-        if (s > 0.80 && l > 0.45 && l < 0.72) {
-          const [r, g, b] = hslToRgb(h, 0.76, clamp(l + 0.05, 0.58, 0.76));
+        // Soften neon colored links/prices (magenta, neon orange, neon green) on dark cards
+        if (chroma > 0.50 && l > 0.42 && l < 0.75) {
+          const [r, g, b] = hslToRgb(h, Math.min(s, 0.65), clamp(l + 0.06, 0.60, 0.74));
           return formatRgb(r, g, b, c.a, c.alphaExpr);
         }
         return preserveCascade ? formatRgb(c.r, c.g, c.b, c.a, c.alphaExpr) : null;
@@ -647,29 +656,29 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       let newH = h;
       let newS = s;
       let newL;
-      if (s < 0.12) {
+      if (chroma < 0.10) {
         newH = tokens.fgHue;
-        newS = Math.max(s * 0.35, tokens.fgSat);
-        newL = tokens.fgTop - Math.sqrt(clamp(lum / 0.40, 0, 1)) * 0.24;
+        newS = tokens.fgSat;
+        newL = tokens.fgTop - Math.sqrt(clamp(lum / 0.40, 0, 1)) * 0.22;
       } else {
-        newS = clamp(s * 0.80, 0.36, 0.78);
-        newL = clamp((tokens.fgTop - 0.09) - lum * 0.15, 0.64, 0.81);
+        // Calm readable accent text (no neon eye vibration)
+        newS = clamp(s * 0.72, 0.30, 0.66);
+        newL = clamp((tokens.fgTop - 0.06) - lum * 0.14, 0.62, 0.78);
       }
-      const [r, g, b] = hslToRgb(newH, newS, clamp(newL, 0.55, 0.96));
+      const [r, g, b] = hslToRgb(newH, newS, clamp(newL, 0.52, 0.94));
       return formatRgb(r, g, b, c.a, c.alphaExpr);
     }
 
     if (role === "border") {
       if (lum >= 0.35) {
-        const newS = s < 0.1 ? tokens.neutralSat : Math.min(s, 0.30);
-        const newH = s < 0.1 ? tokens.neutralHue : h;
-        // Whisper-soft hairline border (+5% above card, eliminates wireframe grid glare!)
-        const newL = tokens.borderL + (1 - lum) * 0.06;
-        const [r, g, b] = hslToRgb(newH, newS, clamp(newL, 0.12, 0.28));
+        const newS = chroma < 0.11 ? tokens.neutralSat : Math.min(s, 0.20);
+        const newH = chroma < 0.11 ? tokens.neutralHue : h;
+        const newL = tokens.borderL + (1 - lum) * 0.04;
+        const [r, g, b] = hslToRgb(newH, newS, clamp(newL, 0.13, 0.29));
         return formatRgb(r, g, b, c.a, c.alphaExpr);
       }
       if (lum < 0.03) {
-        const [r, g, b] = hslToRgb(h, Math.min(s, 0.15), clamp(tokens.borderL + 0.04, 0.17, 0.28));
+        const [r, g, b] = hslToRgb(tokens.neutralHue, tokens.neutralSat, clamp(tokens.borderL + 0.03, 0.17, 0.28));
         return formatRgb(r, g, b, c.a, c.alphaExpr);
       }
       return preserveCascade ? formatRgb(c.r, c.g, c.b, c.a, c.alphaExpr) : null;
@@ -678,7 +687,152 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return null;
   }
 
-  // Channel triplet formats used by Tailwind, shadcn, Vuetify, Bootstrap & MUI
+  // ---------- Brand-Safe SVG XML Color Rewriter (0 `filter: invert` Hue Corruption!) ----------
+
+  const SVG_DARK_HEX_ATTR_RE = /\b(fill|stroke)\s*=\s*(['"])\s*(?:#(?:000(?:000)?|111(?:111)?|1[0-9a-f]{5}|2[0-9a-f]{5}|3[0-8][0-9a-f]{4}|222|333|444)|black|rgb\(\s*(?:[0-5]?\d)\s*,\s*(?:[0-5]?\d)\s*,\s*(?:[0-5]?\d)\s*\))\s*\2/gi;
+  const SVG_DARK_CSS_PROP_RE = /\b(fill|stroke)\s*:\s*(?:#(?:000(?:000)?|111(?:111)?|1[0-9a-f]{5}|2[0-9a-f]{5}|3[0-8][0-9a-f]{4}|222|333|444)|black|rgb\(\s*(?:[0-5]?\d)\s*,\s*(?:[0-5]?\d)\s*,\s*(?:[0-5]?\d)\s*\))(?=[;\s}"'])/gi;
+
+  function rewriteDarkSvgXml(rawSvg, fgHex) {
+    if (!rawSvg || rawSvg.length > 65_000) return null;
+    const svgStart = rawSvg.search(/<svg[\s>]/i);
+    if (svgStart === -1) return null;
+    if (/<image[\s>]/i.test(rawSvg)) return null; // skip raster-embedded SVGs
+    // Skip multi-layer payment/flag badges that carry their own full white background rect
+    if (/<rect[^>]+width\s*=\s*['"]100%['"][^>]+fill\s*=\s*['"](?:#fff(?:fff)?|white)['"]/i.test(rawSvg)) {
+      return null;
+    }
+
+    let xml = rawSvg.slice(svgStart);
+    let changed = false;
+
+    xml = xml.replace(SVG_DARK_HEX_ATTR_RE, (_m, attr, q) => {
+      changed = true;
+      return `${attr}=${q}${fgHex}${q}`;
+    });
+
+    xml = xml.replace(SVG_DARK_CSS_PROP_RE, (_m, prop) => {
+      changed = true;
+      return `${prop}:${fgHex}`;
+    });
+
+    // If <svg> has shapes without explicit fill/stroke (defaulting to SVG black #000!), set root fill=fgHex
+    // (any child path with fill="#5d3ebc" or fill="#ff6000" or fill="none" overrides root fill automatically!)
+    const openTagMatch = xml.match(/^<svg\b[^>]*>/i);
+    if (openTagMatch && !/\bfill\s*=/i.test(openTagMatch[0])) {
+      if (/<(?:path|polygon|circle|rect|g|use)\b/i.test(xml)) {
+        xml = xml.replace(/^<svg\b/i, `<svg fill="${fgHex}"`);
+        changed = true;
+      }
+    }
+
+    if (!changed) return null;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
+  }
+
+  function rewriteInlineSvgDataUri(cssVal, fgHex) {
+    if (!cssVal || !/data:image\/svg\+xml/i.test(cssVal)) return null;
+    let changed = false;
+    const out = cssVal.replace(/url\(\s*(['"]?)(data:image\/svg\+xml[^'")]+)\1\s*\)/gi, (full, q, dataUri) => {
+      const comma = dataUri.indexOf(",");
+      if (comma === -1) return full;
+      const meta = dataUri.slice(0, comma).toLowerCase();
+      const body = dataUri.slice(comma + 1);
+      let decoded = "";
+      try {
+        if (meta.includes(";base64")) {
+          decoded = atob(body);
+        } else {
+          decoded = decodeURIComponent(body);
+        }
+      } catch {
+        return full;
+      }
+      const nextUri = rewriteDarkSvgXml(decoded, fgHex);
+      if (!nextUri) return full;
+      changed = true;
+      const quote = q || '"';
+      return `url(${quote}${nextUri}${quote})`;
+    });
+    return changed ? out : null;
+  }
+
+  function renderIconOverridesStyle(tokens) {
+    if (pendingCssSvgRules.size === 0) return;
+    const rules = [];
+    for (const item of pendingCssSvgRules.values()) {
+      const key = `${item.svgUrl}|${tokens.fgHex}`;
+      const dataUri = svgDataUriCache.get(key);
+      if (dataUri) {
+        rules.push(`html[data-zld="smart"] ${item.sel}, html[data-zld="oled"] ${item.sel} { background-image: url("${dataUri}")${item.imp}; }`);
+      }
+    }
+    const el = ensureTrailingRootStyle(ICON_STYLE_ID);
+    if (el) {
+      const txt = rules.join("\n");
+      if (el.textContent !== txt) el.textContent = txt;
+      syncStyleOrder();
+    }
+  }
+
+  function requestSvgRewrite(svgUrl, fgHex, onReady) {
+    const cacheKey = `${svgUrl}|${fgHex}`;
+    if (svgDataUriCache.has(cacheKey)) {
+      onReady(svgDataUriCache.get(cacheKey));
+      return;
+    }
+    if (svgPendingUrls.has(cacheKey)) return;
+    svgPendingUrls.add(cacheKey);
+
+    const handleRaw = (svgXml) => {
+      svgPendingUrls.delete(cacheKey);
+      const rewritten = svgXml ? rewriteDarkSvgXml(svgXml, fgHex) : null;
+      if (svgDataUriCache.size > 120) svgDataUriCache.clear();
+      svgDataUriCache.set(cacheKey, rewritten);
+      onReady(rewritten);
+    };
+
+    fetch(svgUrl, { credentials: "omit", cache: "force-cache" })
+      .then((r) => (r.ok ? r.text() : Promise.reject()))
+      .then(handleRaw)
+      .catch(() => {
+        try {
+          chrome.runtime.sendMessage({ type: "FETCH_SVG", url: svgUrl }, (res) => {
+            if (chrome.runtime.lastError || !res || !res.ok || !res.text) {
+              handleRaw(null);
+              return;
+            }
+            handleRaw(res.text);
+          });
+        } catch {
+          svgPendingUrls.delete(cacheKey);
+        }
+      });
+  }
+
+  function rescueSvgImgElements(root, tokens) {
+    if (!root || !root.querySelectorAll) return;
+    const imgs = root.querySelectorAll('img[src*=".svg" i], img[data-zld-orig-src]');
+    for (let i = 0; i < imgs.length; i++) {
+      const img = imgs[i];
+      const origSrc = img.getAttribute("data-zld-orig-src") || img.getAttribute("src") || "";
+      if (!origSrc || origSrc.startsWith("data:")) continue;
+      const absUrl = resolveUrlSafe(origSrc, location.href);
+      if (!absUrl.startsWith("http://") && !absUrl.startsWith("https://")) continue;
+
+      requestSvgRewrite(absUrl, tokens.fgHex, (dataUri) => {
+        if (!smartEngineActive || !img.isConnected || !dataUri) return;
+        if (!img.hasAttribute("data-zld-orig-src")) {
+          img.setAttribute("data-zld-orig-src", origSrc);
+        }
+        if (img.getAttribute("src") !== dataUri) {
+          img.setAttribute("src", dataUri);
+        }
+      });
+    }
+  }
+
+  // ---------- CSS Variables & Stylesheet Rewriter ----------
+
   const BARE_HSL_RE = /^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)%\s+(\d+(?:\.\d+)?)%$/;
   const BARE_RGB_COMMA_RE = /^(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})$/;
   const BARE_RGB_SPACE_RE = /^(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})$/;
@@ -722,7 +876,6 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     if (/^--(?:tw-|palette-|white$|black$|(?:color-)?(?:gray|grey|slate|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)(?:-\d+)?$)/i.test(low)) {
       return null;
     }
-
     if (/(?:^|[-_])(?:foreground|fg|fgcolor|text-color|font-color|heading-color|title-color|body-color|label-color|ink|on-surface|on-background|color-text)(?:$|[-_])/i.test(low)) {
       return "fg";
     }
@@ -744,11 +897,9 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return null;
   }
 
-  // ---------- Stylesheet Scanner & Universal CSSOM Rewriter ----------
-
   const DARK_THEME_SEL_RE = /(?:^|[\s>+~,(])(?:\.dark|\.theme-dark|\.dark-theme|\.night-mode)(?![-\w])|\[data-(?:[a-z0-9]+-)?(?:theme|color-scheme|color-mode|mode)=["']?dark["']?\]/i;
   const ROOT_LIKE_SEL_RE = /(?:^|,\s*)(?::root|html|body|:host|\*|#app|#__next|#root|\[data-(?:[a-z0-9]+-)?(?:theme|color-scheme|color-mode)=["']?light["']?\]|\.(?:light|theme-light|light-theme)(?![-\w]))(?=$|[\s>+~,:.[])/i;
-  const CANVAS_SEL_RE = /^\s*(?::root|html|body|#app|#__next|#root|main)(?:\.[a-z0-9_-]+|\[[^\]]+\])*\s*(?:,\s*(?::root|html|body|#app|#__next|#root|main)(?:\.[a-z0-9_-]+|\[[^\]]+\])*\s*)*$/i;
+  const CANVAS_SEL_RE = /^\s*(?::root|html|body)(?:\.[a-z0-9_-]+|\[[^\]]+\])*\s*(?:,\s*(?::root|html|body)(?:\.[a-z0-9_-]+|\[[^\]]+\])*\s*)*$/i;
 
   function isDarkScopedSelector(sel) {
     return Boolean(sel && DARK_THEME_SEL_RE.test(sel));
@@ -785,13 +936,23 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (rule.cssRules && rule.cssRules.length > 0) {
           collectVarsFromRules(rule.cssRules, rootVars, scopedVars, sheetHref);
         }
-      } else if (rule.type === 3) { // CSSImportRule
-        const impSheet = getImportedSheet(rule, sheetHref);
-        if (impSheet) {
-          try {
-            collectVarsFromRules(impSheet.cssRules, rootVars, scopedVars, impSheet.__zldHref || rule.href || sheetHref);
-          } catch {
-            // Ignore inaccessible import
+      } else if (rule.type === 3) {
+        const impUrl = resolveUrlSafe(rule.href || rule.styleSheet?.href, sheetHref);
+        try {
+          if (rule.styleSheet && rule.styleSheet.cssRules) {
+            collectVarsFromRules(rule.styleSheet.cssRules, rootVars, scopedVars, impUrl || sheetHref);
+            continue;
+          }
+        } catch {
+          // Cross-origin @import
+        }
+        if (impUrl) {
+          const cached = remoteSheetData.get(impUrl);
+          if (cached) {
+            for (const [k, v] of cached.scopedVars) if (!scopedVars.has(k)) scopedVars.set(k, v);
+            for (const [k, v] of cached.rootVars) rootVars.set(k, v);
+          } else {
+            requestRemoteCss(impUrl);
           }
         }
       } else if (rule.cssRules) {
@@ -862,6 +1023,15 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return out;
   }
 
+  function resolveUrlSafe(rel, base) {
+    if (!rel) return "";
+    try {
+      return new URL(rel, base || location.href).href;
+    } catch {
+      return rel;
+    }
+  }
+
   function resolveRelativeCssUrls(cssVal, baseHref) {
     if (!baseHref || !cssVal || !/url\(/i.test(cssVal)) return cssVal;
     return cssVal.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (full, quote, rawUrl) => {
@@ -928,14 +1098,68 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
           changed = true;
           return next;
         }
-      } else if (!hasInsetOrSpread && lum >= 0.65 && c.a >= 0.15) {
-        // Soften glaring light drop-shadows on dark backgrounds
+      } else if (!hasInsetOrSpread && lum >= 0.65 && c.a >= 0.12) {
         changed = true;
-        return `rgba(0, 0, 0, ${Number(Math.min(c.a * 1.4, 0.35).toFixed(2))})`;
+        return `rgba(0, 0, 0, ${Number(Math.min(c.a * 1.3, 0.30).toFixed(2))})`;
       }
       return tok;
     });
     return changed ? replaced : null;
+  }
+
+  // Detect CSS `background-image: url("...svg")` or small PNG sprite icon rules (`🔍`, `📍`, `🛒`, `♡`)
+  const CSS_URL_EXTRACT_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/i;
+  const PURE_ICON_PSEUDO_SEL_RE = /(?::before|:after|\bi\.[a-z0-9_-]+|\[class\*=["']?(?:ico|sprite)[^"']*["']?\])\s*$/i;
+
+  function maybeHandleBackgroundIconUrl(rawBgImg, style, selectorText, imp, tokens, sheetHref, outDecls) {
+    if (!rawBgImg || !selectorText) return;
+    // 1. Inline data:image/svg+xml background icon
+    if (/data:image\/svg\+xml/i.test(rawBgImg)) {
+      const rewrittenData = rewriteInlineSvgDataUri(rawBgImg, tokens.fgHex);
+      if (rewrittenData) {
+        outDecls.push(`background-image: ${rewrittenData}${imp}`);
+      }
+      return;
+    }
+
+    const m = rawBgImg.match(CSS_URL_EXTRACT_RE);
+    if (!m) return;
+    const rawUrl = m[2].trim();
+    if (!rawUrl || rawUrl.startsWith("data:") || rawUrl.startsWith("blob:")) return;
+    const absUrl = resolveUrlSafe(rawUrl, sheetHref);
+
+    // 2. External `.svg` background icon (e.g. search.svg, location.svg, basket.svg, heart.svg)
+    if (/\.svg(?:$|[?#])/i.test(absUrl) && (absUrl.startsWith("http://") || absUrl.startsWith("https://"))) {
+      const bgCol = style.getPropertyValue("background-color").trim();
+      const parsedBg = bgCol ? parseColor(bgCol) : null;
+      // Skip if sitting on an intentionally dark/brand button surface
+      if (parsedBg && parsedBg.a >= 0.5 && relativeLuminance(parsedBg.r, parsedBg.g, parsedBg.b) < 0.30) {
+        return;
+      }
+      const cacheKey = `${absUrl}|${tokens.fgHex}`;
+      if (svgDataUriCache.has(cacheKey)) {
+        const uri = svgDataUriCache.get(cacheKey);
+        if (uri) outDecls.push(`background-image: url("${uri}")${imp}`);
+      } else if (pendingCssSvgRules.size < 160) {
+        pendingCssSvgRules.set(`${selectorText}\x1f${absUrl}`, { sel: selectorText, svgUrl: absUrl, imp });
+        requestSvgRewrite(absUrl, tokens.fgHex, (uri) => {
+          if (uri && smartEngineActive) {
+            renderIconOverridesStyle(computePaletteTokens(currentEffective));
+          }
+        });
+      }
+      return;
+    }
+
+    // 3. Small raster PNG/WebP sprite icon on pure icon pseudo-element / <i> tag (`<= 38x38`, transparent bg)
+    if (/\.(?:png|webp|gif)(?:$|[?#])/i.test(absUrl) && PURE_ICON_PSEUDO_SEL_RE.test(selectorText)) {
+      const w = parseFloat(style.getPropertyValue("width"));
+      const h = parseFloat(style.getPropertyValue("height"));
+      const bgCol = style.getPropertyValue("background-color").trim();
+      if (w >= 10 && w <= 38 && h >= 10 && h <= 38 && (!bgCol || isTransparentKeyword(bgCol))) {
+        outDecls.push(`filter: invert(0.82) hue-rotate(180deg)${imp}`);
+      }
+    }
   }
 
   const BORDER_COLOR_LONGHANDS = new Set([
@@ -962,6 +1186,9 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     ["border-block", "border-block-color"]
   ];
 
+  // Precision switch-knob rule: ONLY actual switch/toggle/slider thumbs (never `+` square buttons!)
+  const SWITCH_KNOB_SEL_RE = /(?:switch|toggle|slider)[-\w]*(?:::?before|::?after|\s+\.[-\w]*(?:knob|thumb|dot|circle|handle))|\.[-\w]*(?:switch|toggle)[-\w]*(?:knob|thumb|handle)\b/i;
+
   function rewriteStyleDeclaration(style, selectorText, varMap, tokens, sheetHref) {
     const outDecls = [];
     const isRoot = isRootLikeSelector(selectorText);
@@ -970,11 +1197,12 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
     const isSwitchKnobRule = Boolean(
       selectorText &&
-      /(?:::before|::after|knob|thumb|handle|switch|toggle)/i.test(selectorText) &&
+      SWITCH_KNOB_SEL_RE.test(selectorText) &&
       (() => {
         const w = parseFloat(style.getPropertyValue("width"));
         const h = parseFloat(style.getPropertyValue("height"));
-        return w > 0 && w <= 28 && h > 0 && h <= 28 && Boolean(style.getPropertyValue("border-radius") || style.getPropertyValue("border-top-left-radius"));
+        const rad = style.getPropertyValue("border-radius") || style.getPropertyValue("border-top-left-radius");
+        return w > 0 && w <= 28 && h > 0 && h <= 28 && (rad.includes("50%") || parseFloat(rad) >= w * 0.4);
       })()
     );
 
@@ -1024,9 +1252,12 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (next) outDecls.push(`background-color: ${next}${imp}`);
       } else if (prop === "background-image") {
         seenBgImage = true;
-        if (/gradient\(/i.test(rawVal) || (rawVal.includes("var(") && /gradient\(/i.test(resolveCssVars(rawVal, varMap, localVars)))) {
-          const next = transformGradientOrMulti(rawVal, bgRole, varMap, localVars, tokens, sheetHref);
+        const resolvedImg = rawVal.includes("var(") ? resolveCssVars(rawVal, varMap, localVars) : rawVal;
+        if (/gradient\(/i.test(resolvedImg)) {
+          const next = transformGradientOrMulti(resolvedImg, bgRole, varMap, localVars, tokens, sheetHref);
           if (next) outDecls.push(`background-image: ${next}${imp}`);
+        } else if (/url\(/i.test(resolvedImg)) {
+          maybeHandleBackgroundIconUrl(resolvedImg, style, selectorText, imp, tokens, sheetHref, outDecls);
         }
       } else if (prop === "color" || prop === "text-decoration-color" || prop === "caret-color" || prop === "-webkit-text-fill-color") {
         const resolved = resolveCssVars(rawVal, varMap, localVars);
@@ -1050,7 +1281,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       }
     }
 
-    // Chromium CSSOM Pending-Substitution Recovery for `background: var(...)` & `border: ... var(...)`
+    // Chromium CSSOM Pending-Substitution Recovery (`background: var(...)`, `border: ... var(...)`)
     if (!seenBgColor) {
       const bgShorthand = style.getPropertyValue("background").trim();
       if (bgShorthand) {
@@ -1065,6 +1296,9 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
               if (nextGrad) outDecls.push(`background: ${nextGrad}${bgImp}`);
             }
           } else if (/url\(/i.test(resolvedBg)) {
+            if (!seenBgImage) {
+              maybeHandleBackgroundIconUrl(resolvedBg, style, selectorText, bgImp, tokens, sheetHref, outDecls);
+            }
             const colorTok = extractColorFromShorthand(resolvedBg);
             if (colorTok) {
               const nextCol = transformColor(colorTok, bgRole, tokens, !isHtmlOrRoot);
@@ -1129,36 +1363,11 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return outDecls;
   }
 
-  function resolveUrlSafe(rel, base) {
-    if (!rel) return "";
-    try {
-      return new URL(rel, base || location.href).href;
-    } catch {
-      return rel;
-    }
-  }
-
-  function getImportedSheet(importRule, parentHref) {
-    try {
-      if (importRule.styleSheet && importRule.styleSheet.cssRules) {
-        return importRule.styleSheet;
-      }
-    } catch {
-      // Cross-origin @import — fall through to remote fetch
-    }
-    const targetUrl = resolveUrlSafe(importRule.href || importRule.styleSheet?.href, parentHref);
-    if (targetUrl) {
-      if (remoteSheetCache.has(targetUrl)) return remoteSheetCache.get(targetUrl);
-      requestRemoteCss(targetUrl);
-    }
-    return null;
-  }
-
   function rewriteRuleList(ruleList, varMap, tokens, osPrefersDark, sheetHref, out) {
     if (!ruleList) return;
     for (let i = 0; i < ruleList.length; i++) {
       const rule = ruleList[i];
-      if (rule.type === 1) { // CSSStyleRule
+      if (rule.type === 1) {
         const sel = rule.selectorText || "";
         if (isDarkScopedSelector(sel)) continue;
 
@@ -1173,22 +1382,31 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
           if (nested.length > 0) parts.push(nested.join("\n"));
           out.push(`${sel} {\n${parts.join("\n")}\n}`);
         }
-      } else if (rule.type === 3) { // CSSImportRule
+      } else if (rule.type === 3) {
         const mediaText = rule.media && rule.media.mediaText ? rule.media.mediaText.trim() : "";
         if (/\bprint\b/i.test(mediaText)) continue;
-        const impSheet = getImportedSheet(rule, sheetHref);
-        if (impSheet) {
-          const inner = [];
-          try {
-            rewriteRuleList(impSheet.cssRules, varMap, tokens, osPrefersDark, impSheet.__zldHref || resolveUrlSafe(rule.href, sheetHref), inner);
-          } catch {
-            // Ignore inaccessible imported rules
+        const impUrl = resolveUrlSafe(rule.href || rule.styleSheet?.href, sheetHref);
+        try {
+          if (rule.styleSheet && rule.styleSheet.cssRules) {
+            const inner = [];
+            rewriteRuleList(rule.styleSheet.cssRules, varMap, tokens, osPrefersDark, impUrl || sheetHref, inner);
+            if (inner.length > 0) {
+              out.push(mediaText ? `@media ${mediaText} {\n${inner.join("\n")}\n}` : inner.join("\n"));
+            }
+            continue;
           }
-          if (inner.length > 0) {
-            out.push(mediaText ? `@media ${mediaText} {\n${inner.join("\n")}\n}` : inner.join("\n"));
+        } catch {
+          // Cross-origin @import
+        }
+        if (impUrl) {
+          const cached = compileRemoteSheetIfNeeded(impUrl, varMap, tokens, osPrefersDark);
+          if (cached && cached.css) {
+            out.push(mediaText ? `@media ${mediaText} {\n${cached.css}\n}` : cached.css);
+          } else if (!cached) {
+            requestRemoteCss(impUrl);
           }
         }
-      } else if (rule.type === 4) { // CSSMediaRule
+      } else if (rule.type === 4) {
         const cond = (rule.conditionText || rule.media?.mediaText || "").trim();
         if (/\bprint\b/i.test(cond)) continue;
 
@@ -1207,7 +1425,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (inner.length > 0) {
           out.push(cond ? `@media ${cond} {\n${inner.join("\n")}\n}` : inner.join("\n"));
         }
-      } else if (rule.type === 12) { // CSSSupportsRule
+      } else if (rule.type === 12) {
         const inner = [];
         rewriteRuleList(rule.cssRules, varMap, tokens, osPrefersDark, sheetHref, inner);
         if (inner.length > 0) {
@@ -1231,7 +1449,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         } else {
           out.push(inner.join("\n"));
         }
-      } else if (rule.style && rule.style.length > 0) { // CSSNestedDeclarations
+      } else if (rule.style && rule.style.length > 0) {
         const decls = rewriteStyleDeclaration(rule.style, "", varMap, tokens, sheetHref);
         if (decls.length > 0) {
           out.push(`${decls.join("; ")};`);
@@ -1240,10 +1458,11 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     }
   }
 
+  // ---------- Zero-Retained-CSSOM Remote Stylesheet Pipeline ----------
+
   const CSS_IMPORT_RE = /@import\s+(?:url\(\s*(['"]?)([^'")]+)\1\s*\)|(['"])([^'"]+)\3)\s*([^;]*);/gi;
 
-  function parseAndCacheRemoteCss(href, rawCss) {
-    remoteFetchedUrls.add(href);
+  function ingestRemoteCssText(href, rawCss) {
     const deps = [];
     const strippedCss = rawCss.replace(CSS_IMPORT_RE, (_m, _q1, u1, _q2, u2, mediaPart) => {
       if (mediaPart && /\bprint\b/i.test(mediaPart)) return "";
@@ -1254,40 +1473,71 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       }
       return "";
     });
-    if (deps.length > 0) remoteImportDeps.set(href, deps);
 
+    const rootVars = new Map();
+    const scopedVars = new Map();
     try {
-      const parsedSheet = new CSSStyleSheet();
-      parsedSheet.replaceSync(strippedCss);
-      Object.defineProperty(parsedSheet, "__zldHref", { value: href, enumerable: false });
-      if (remoteSheetCache.size >= 24) {
-        const oldest = remoteSheetCache.keys().next().value;
-        remoteSheetCache.delete(oldest);
-      }
-      remoteSheetCache.set(href, parsedSheet);
+      const tempSheet = new CSSStyleSheet();
+      tempSheet.replaceSync(strippedCss);
+      collectVarsFromRules(tempSheet.cssRules, rootVars, scopedVars, href);
+      // tempSheet is NOT stored -> Blink frees C++ StyleSheetContents immediately!
     } catch {
-      // Ignore unparseable stylesheet
+      // Ignore unparseable CSS
     }
+
+    if (remoteSheetData.size >= 30) {
+      const oldest = remoteSheetData.keys().next().value;
+      remoteSheetData.delete(oldest);
+    }
+    remoteSheetData.set(href, { rootVars, scopedVars, deps, varSig: "", css: "" });
+    remoteRawTemp.set(href, strippedCss);
   }
 
-  function requestRemoteCss(href) {
+  function compileRemoteSheetIfNeeded(href, mergedVars, tokens, osPrefersDark, varSig) {
+    const meta = remoteSheetData.get(href);
+    if (!meta) return null;
+    if (meta.varSig === varSig) return meta;
+
+    const stripped = remoteRawTemp.get(href);
+    if (!stripped) {
+      // Slider changed after temp text was evicted — re-pull from Service Worker 8MB LRU cache in ~1ms
+      remoteCssPending.delete(href);
+      requestRemoteCss(href, true);
+      return meta;
+    }
+
+    try {
+      const tempSheet = new CSSStyleSheet();
+      tempSheet.replaceSync(stripped);
+      const out = [];
+      rewriteRuleList(tempSheet.cssRules, mergedVars, tokens, osPrefersDark, href, out);
+      meta.css = out.join("\n");
+      meta.varSig = varSig;
+    } catch {
+      meta.css = "";
+      meta.varSig = varSig;
+    }
+    // Free raw multi-MB CSS string from tab heap right after compiling!
+    remoteRawTemp.delete(href);
+    return meta;
+  }
+
+  function requestRemoteCss(href, forceRecompile = false) {
     if (!href || (!href.startsWith("http://") && !href.startsWith("https://"))) return;
-    if (remoteFetchedUrls.has(href) || remoteCssPending.has(href)) return;
+    if (!forceRecompile && remoteSheetData.has(href)) return;
+    if (remoteCssPending.has(href)) return;
     remoteCssPending.add(href);
 
     const onLoaded = (cssText) => {
       remoteCssPending.delete(href);
       if (!cssText) return;
-      parseAndCacheRemoteCss(href, cssText);
-      if (smartEngineActive) {
-        clearComputedFallbacksAndRescan();
-        scheduleSmartRebuild(20);
-      }
+      ingestRemoteCssText(href, cssText);
+      if (smartEngineActive) scheduleSmartRebuild(20);
     };
 
     fetch(href, { credentials: "omit", cache: "force-cache" })
       .then((r) => (r.ok ? r.text() : Promise.reject()))
-      .then((txt) => onLoaded(txt))
+      .then(onLoaded)
       .catch(() => {
         try {
           chrome.runtime.sendMessage({ type: "FETCH_CSS", url: href }, (res) => {
@@ -1303,25 +1553,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       });
   }
 
-  function appendRemoteSheetWithDeps(href, outList, visited) {
-    if (!href || visited.has(href)) return;
-    visited.add(href);
-    const deps = remoteImportDeps.get(href);
-    if (deps) {
-      for (let i = 0; i < deps.length; i++) {
-        appendRemoteSheetWithDeps(deps[i], outList, visited);
-      }
-    }
-    if (remoteSheetCache.has(href)) {
-      outList.push(remoteSheetCache.get(href));
-    } else {
-      requestRemoteCss(href);
-    }
-  }
-
-  function getCandidateSheets(rootDoc = document) {
-    const result = [];
-    const visitedRemote = new Set();
+  function collectCandidateItems(rootDoc, outItems, visitedRemote) {
     const docSheets = rootDoc.styleSheets;
     if (docSheets) {
       for (let i = 0; i < docSheets.length; i++) {
@@ -1332,26 +1564,40 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (owner && owner.hasAttribute && owner.hasAttribute("data-zld-shadow")) continue;
         try {
           if (sheet.cssRules) {
-            result.push(sheet);
+            outItems.push({ kind: "local", sheet });
           }
         } catch {
           if (sheet.href) {
-            appendRemoteSheetWithDeps(sheet.href, result, visitedRemote);
+            appendRemoteUrlsInOrder(sheet.href, outItems, visitedRemote);
           }
         }
       }
     }
-
     if (rootDoc.adoptedStyleSheets && rootDoc.adoptedStyleSheets.length > 0) {
       for (const s of rootDoc.adoptedStyleSheets) {
         try {
-          if (s && !s.disabled && !s.__zldInternal && s.cssRules) result.push(s);
+          if (s && !s.disabled && !s.__zldInternal && s.cssRules) {
+            outItems.push({ kind: "local", sheet: s });
+          }
         } catch {
           // Ignore inaccessible adopted sheet
         }
       }
     }
-    return result;
+  }
+
+  function appendRemoteUrlsInOrder(href, outItems, visited) {
+    if (!href || visited.has(href)) return;
+    visited.add(href);
+    const meta = remoteSheetData.get(href);
+    if (!meta) {
+      requestRemoteCss(href);
+      return;
+    }
+    for (let i = 0; i < meta.deps.length; i++) {
+      appendRemoteUrlsInOrder(meta.deps[i], outItems, visited);
+    }
+    outItems.push({ kind: "remote", href, meta });
   }
 
   function computeVarSignature(tokens, osPrefersDark, varMap) {
@@ -1380,17 +1626,12 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
   function syncStyleOrder() {
     const root = document.documentElement;
     if (!root) return;
-    const smartEl = document.getElementById(SMART_STYLE_ID);
-    const guardEl = document.getElementById(GUARD_STYLE_ID);
-    if (smartEl && guardEl) {
-      if (guardEl.previousElementSibling !== smartEl || root.lastElementChild !== guardEl) {
-        root.appendChild(smartEl);
-        root.appendChild(guardEl);
+    const ids = [SMART_STYLE_ID, ICON_STYLE_ID, GUARD_STYLE_ID];
+    for (let i = 0; i < ids.length; i++) {
+      const el = document.getElementById(ids[i]);
+      if (el && root.lastElementChild !== el) {
+        root.appendChild(el);
       }
-    } else if (smartEl && root.lastElementChild !== smartEl) {
-      root.appendChild(smartEl);
-    } else if (guardEl && root.lastElementChild !== guardEl) {
-      root.appendChild(guardEl);
     }
   }
 
@@ -1398,15 +1639,21 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     if (!smartEngineActive || !document.documentElement) return;
 
     const tokens = computePaletteTokens(currentEffective);
-    const sheets = getCandidateSheets(document);
+    const items = [];
+    collectCandidateItems(document, items, new Set());
     lastKnownSheetCount = document.styleSheets ? document.styleSheets.length : 0;
     const osPrefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
 
     const rootVars = new Map();
     const scopedVars = new Map();
-    for (const s of sheets) {
-      const sHref = s.href || s.__zldHref || location.href;
-      collectVarsFromRules(s.cssRules, rootVars, scopedVars, sHref);
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind === "local") {
+        collectVarsFromRules(it.sheet.cssRules, rootVars, scopedVars, it.sheet.href || location.href);
+      } else {
+        for (const [k, v] of it.meta.scopedVars) if (!scopedVars.has(k)) scopedVars.set(k, v);
+        for (const [k, v] of it.meta.rootVars) rootVars.set(k, v);
+      }
     }
     collectInlineRootVars(document.documentElement, rootVars);
     if (document.body) collectInlineRootVars(document.body, rootVars);
@@ -1418,22 +1665,27 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     const varSig = computeVarSignature(tokens, osPrefersDark, mergedVars);
 
     const chunks = [];
-    for (const s of sheets) {
-      const ruleLen = s.cssRules.length;
-      if (ruleLen === 0) continue;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind === "local") {
+        const s = it.sheet;
+        const ruleLen = s.cssRules.length;
+        if (ruleLen === 0) continue;
 
-      const cached = sheetRewriteCache.get(s);
-      if (cached && cached.ruleLen === ruleLen && cached.varSig === varSig) {
-        if (cached.css) chunks.push(cached.css);
-        continue;
+        const cached = sheetRewriteCache.get(s);
+        if (cached && cached.ruleLen === ruleLen && cached.varSig === varSig) {
+          if (cached.css) chunks.push(cached.css);
+          continue;
+        }
+        const out = [];
+        rewriteRuleList(s.cssRules, mergedVars, tokens, osPrefersDark, s.href || location.href, out);
+        const css = out.join("\n");
+        sheetRewriteCache.set(s, { ruleLen, varSig, css });
+        if (css) chunks.push(css);
+      } else {
+        const compiled = compileRemoteSheetIfNeeded(it.href, mergedVars, tokens, osPrefersDark, varSig);
+        if (compiled && compiled.css) chunks.push(compiled.css);
       }
-
-      const out = [];
-      const sHref = s.href || s.__zldHref || location.href;
-      rewriteRuleList(s.cssRules, mergedVars, tokens, osPrefersDark, sHref, out);
-      const css = out.join("\n");
-      sheetRewriteCache.set(s, { ruleLen, varSig, css });
-      if (css) chunks.push(css);
     }
 
     const styleEl = ensureTrailingRootStyle(SMART_STYLE_ID);
@@ -1444,25 +1696,28 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       }
     }
 
+    if (pendingCssSvgRules.size > 0) {
+      renderIconOverridesStyle(tokens);
+    }
     if (guardEntries.size > 0 && lastGuardPaletteKey !== tokens.cacheKey) {
       renderGuardStyle(tokens);
     }
     syncStyleOrder();
 
     if (trackedShadowRefs.length > 0) {
-      const aliveRefs = [];
+      const alive = [];
       for (let i = 0; i < trackedShadowRefs.length; i++) {
         const sr = trackedShadowRefs[i].deref();
         if (sr && sr.host && sr.host.isConnected) {
-          aliveRefs.push(trackedShadowRefs[i]);
+          alive.push(trackedShadowRefs[i]);
           rebuildShadowRootCss(sr, tokens, osPrefersDark);
         }
       }
-      trackedShadowRefs = aliveRefs;
+      trackedShadowRefs = alive;
     }
 
     if (document.body) {
-      queueSubtreeScan(document.body);
+      scanInlineAndSvgAssets(document.body, tokens);
     }
   }
 
@@ -1481,32 +1736,32 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (!cached && len > 0) return true;
         if (cached && cached.ruleLen !== len) return true;
       } catch {
-        // Cross-origin sheet handled via remoteSheetCache
+        // Cross-origin sheet
       }
     }
     return false;
   }
 
-  // ---------- Shadow DOM Support ----------
+  // ---------- Shadow DOM Support (WeakRef-Safe, 0 Detached DOM Retention) ----------
 
   function rebuildShadowRootCss(shadowRoot, tokens, osPrefersDark) {
-    const sheets = getCandidateSheets(shadowRoot);
+    const items = [];
+    collectCandidateItems(shadowRoot, items, new Set());
     const sRootVars = new Map(latestVarMap);
     const sScopedVars = new Map();
-    for (const s of sheets) {
-      collectVarsFromRules(s.cssRules, sRootVars, sScopedVars, s.href || location.href);
+    for (const it of items) {
+      if (it.kind === "local") {
+        collectVarsFromRules(it.sheet.cssRules, sRootVars, sScopedVars, it.sheet.href || location.href);
+      }
     }
     const merged = new Map(sScopedVars);
     for (const [k, v] of sRootVars) merged.set(k, v);
 
-    const out = [
-      `:host { color-scheme: dark; color: ${tokens.fgPrimary}; }`,
-      `[data-zld-sbg] { background-color: ${tokens.surfaceElevated} !important; color: ${tokens.fgPrimary} !important; }`,
-      `[data-zld-sfg] { color: ${tokens.fgPrimary} !important; }`
-    ];
-    for (const s of sheets) {
-      if (s.cssRules.length === 0) continue;
-      rewriteRuleList(s.cssRules, merged, tokens, osPrefersDark, s.href || location.href, out);
+    const out = [`:host { color-scheme: dark; color: ${tokens.fgPrimary}; }`];
+    for (const it of items) {
+      if (it.kind === "local" && it.sheet.cssRules.length > 0) {
+        rewriteRuleList(it.sheet.cssRules, merged, tokens, osPrefersDark, it.sheet.href || location.href, out);
+      }
     }
 
     let styleEl = shadowRoot.querySelector("style[data-zld-shadow]");
@@ -1516,9 +1771,8 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       shadowRoot.appendChild(styleEl);
     }
     const css = out.join("\n");
-    if (styleEl.textContent !== css) {
-      styleEl.textContent = css;
-    }
+    if (styleEl.textContent !== css) styleEl.textContent = css;
+    scanInlineAndSvgAssets(shadowRoot, tokens);
   }
 
   function registerShadowRoot(shadowRoot) {
@@ -1529,16 +1783,18 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       const tokens = computePaletteTokens(currentEffective);
       const osPrefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
       rebuildShadowRootCss(shadowRoot, tokens, osPrefersDark);
-      queueSubtreeScan(shadowRoot);
     }
   }
 
-  // ---------- Tier 2: Zero-Lag Pooled Guard + SVG/Logo Rescue (0 el.style mutations!) ----------
+  // ---------- Surgical Inline-Only Guard (0 Full-DOM getComputedStyle Walk!) ----------
+
+  const INLINE_COLOR_HINT_RE = /color|background|border|shadow|fill|stroke/i;
 
   function getOrCreateGuardId(rawBg, rawBgRole, rawBgImg, rawFg, rawBd) {
     const sig = `${rawBg || ""}\x1f${rawBgRole || "bg"}\x1f${rawBgImg || ""}\x1f${rawFg || ""}\x1f${rawBd || ""}`;
     let entry = guardEntries.get(sig);
     if (!entry) {
+      if (guardEntries.size > 250) return "";
       guardSeq += 1;
       entry = { id: `g${guardSeq}`, rawBg, rawBgRole: rawBgRole || "bg", rawBgImg, rawFg, rawBd };
       guardEntries.set(sig, entry);
@@ -1551,11 +1807,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
   function renderGuardStyle(tokens) {
     lastGuardPaletteKey = tokens.cacheKey;
-    if (guardEntries.size === 0) {
-      const existing = document.getElementById(GUARD_STYLE_ID);
-      if (existing && existing.textContent) existing.textContent = "";
-      return;
-    }
+    if (guardEntries.size === 0) return;
 
     const rules = [];
     for (const entry of guardEntries.values()) {
@@ -1577,167 +1829,25 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (nextBd) decls.push(`border-color: ${nextBd} !important`);
       }
       if (decls.length > 0) {
-        const sel = `html[data-zld="smart"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]), html[data-zld="oled"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"])`;
-        rules.push(`${sel} { ${decls.join("; ")}; }`);
+        rules.push(`html[data-zld="smart"] [data-zld-inl="${entry.id}"], html[data-zld="oled"] [data-zld-inl="${entry.id}"] { ${decls.join("; ")}; }`);
       }
     }
 
     const guardEl = ensureTrailingRootStyle(GUARD_STYLE_ID);
     if (guardEl) {
       const nextText = rules.join("\n");
-      if (guardEl.textContent !== nextText) {
-        guardEl.textContent = nextText;
-      }
+      if (guardEl.textContent !== nextText) guardEl.textContent = nextText;
       syncStyleOrder();
     }
   }
 
-  function hasDirectText(el) {
-    for (let n = el.firstChild; n; n = n.nextSibling) {
-      if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length > 0) return true;
-    }
-    return false;
-  }
-
-  function isTinyDecorativeLeaf(el) {
-    if (el.childElementCount > 0 || FORM_CONTROL_TAGS.has(el.tagName)) return false;
-    if (el.textContent && el.textContent.trim().length > 0) return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 && rect.width <= 36 && rect.height <= 36;
-  }
-
-  // Rescue invisible black-on-black inline `<svg>` wordmarks & icons (while preserving colored paths & payment badges)
-  function svgHasOwnLightBackdrop(svgEl, svgRect) {
-    const kids = svgEl.children;
-    const maxCheck = Math.min(kids.length, 4);
-    for (let i = 0; i < maxCheck; i++) {
-      const ch = kids[i];
-      const tag = ch.tagName ? ch.tagName.toUpperCase() : "";
-      if (tag !== "RECT" && tag !== "CIRCLE" && tag !== "PATH") continue;
-      const fill = getComputedStyle(ch).fill;
-      const c = parseColor(fill);
-      if (c && c.a >= 0.7 && relativeLuminance(c.r, c.g, c.b) >= 0.45) {
-        const r = ch.getBoundingClientRect();
-        if (r.width >= svgRect.width * 0.55 && r.height >= svgRect.height * 0.55) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  function inspectSvgElement(svgEl) {
-    const rect = svgEl.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0 || rect.width > 380 || rect.height > 140) return;
-
-    const bgLum = findEffectiveOpaqueBgLuminance(svgEl.parentElement);
-    if (bgLum !== null && bgLum >= 0.25) return;
-    if (svgHasOwnLightBackdrop(svgEl, rect)) return;
-
-    const nodes = svgEl.querySelectorAll("path, polygon, polyline, rect, circle, ellipse, line, text, tspan");
-    const limit = Math.min(nodes.length, 48);
-    for (let i = 0; i < limit; i++) {
-      const sh = nodes[i];
-      const cs = getComputedStyle(sh);
-      const fillStr = cs.fill;
-      if (fillStr && fillStr !== "none" && !fillStr.startsWith("url(")) {
-        const fc = parseColor(fillStr);
-        if (fc && fc.a >= 0.5) {
-          const [, fs] = rgbToHsl(fc.r, fc.g, fc.b);
-          const flum = relativeLuminance(fc.r, fc.g, fc.b);
-          if (flum < 0.16 && fs < 0.22) {
-            sh.setAttribute("data-zld-svgf", "1");
-          }
-        }
-      }
-      const strokeStr = cs.stroke;
-      if (strokeStr && strokeStr !== "none" && !strokeStr.startsWith("url(")) {
-        const sc = parseColor(strokeStr);
-        if (sc && sc.a >= 0.5) {
-          const [, ss] = rgbToHsl(sc.r, sc.g, sc.b);
-          const slum = relativeLuminance(sc.r, sc.g, sc.b);
-          if (slum < 0.20 && ss < 0.22) {
-            sh.setAttribute("data-zld-svgs", "1");
-          }
-        }
-      }
-    }
-  }
-
-  // Rescue `<img src="*.svg">` dark wordmark logos (e.g. Trendyol `ty-plus.svg`) sitting on darkened headers
-  function inspectSvgImageLogo(imgEl) {
-    const src = imgEl.getAttribute("src") || "";
-    if (!src) return;
-    const isSvgSrc = /\.svg(?:$|[?#])/i.test(src) || /^data:image\/svg/i.test(src);
-    if (!isSvgSrc) return;
-
-    const checkNow = () => {
-      if (!smartEngineActive || !imgEl.isConnected) return;
-      const rect = imgEl.getBoundingClientRect();
-      if (rect.width < 18 || rect.width > 340 || rect.height < 8 || rect.height > 110) return;
-
-      const bgLum = findEffectiveOpaqueBgLuminance(imgEl);
-      if (bgLum !== null && bgLum >= 0.25) return;
-
-      // Try exact pixel luminance sampling if same-origin / CORS-allowed
-      try {
-        if (!svgImgProbeCanvas) {
-          svgImgProbeCanvas = document.createElement("canvas");
-          svgImgProbeCanvas.width = 24;
-          svgImgProbeCanvas.height = 12;
-          svgImgProbeCtx = svgImgProbeCanvas.getContext("2d", { willReadFrequently: true });
-        }
-        if (svgImgProbeCtx && imgEl.complete && imgEl.naturalWidth > 0) {
-          svgImgProbeCtx.clearRect(0, 0, 24, 12);
-          svgImgProbeCtx.drawImage(imgEl, 0, 0, 24, 12);
-          const data = svgImgProbeCtx.getImageData(0, 0, 24, 12).data;
-          let opaqueMono = 0;
-          let darkMono = 0;
-          let brightMono = 0;
-          for (let p = 0; p < data.length; p += 4) {
-            if (data[p + 3] < 64) continue;
-            const [, sat] = rgbToHsl(data[p], data[p + 1], data[p + 2]);
-            if (sat > 0.28) continue; // ignore colored brand part (e.g. orange "plus")
-            opaqueMono++;
-            const l = relativeLuminance(data[p], data[p + 1], data[p + 2]);
-            if (l < 0.16) darkMono++;
-            else if (l > 0.60) brightMono++;
-          }
-          if (opaqueMono >= 4 && darkMono / opaqueMono >= 0.65 && brightMono / opaqueMono < 0.15) {
-            imgEl.setAttribute("data-zld-svglogo", "1");
-          }
-          return;
-        }
-      } catch {
-        // Tainted cross-origin SVG image — use structural logo heuristic below
-      }
-
-      const isLogoContext = Boolean(
-        /logo|brand/i.test(src) ||
-        /logo|brand/i.test(imgEl.className || "") ||
-        /logo|brand/i.test(imgEl.id || "") ||
-        imgEl.closest('[id*="logo" i], [class*="logo" i], header a[href="/"]')
-      );
-      if (isLogoContext) {
-        imgEl.setAttribute("data-zld-svglogo", "1");
-      }
-    };
-
-    if (imgEl.complete) {
-      checkNow();
-    } else {
-      imgEl.addEventListener("load", checkNow, { once: true });
-    }
-  }
-
-  const INLINE_COLOR_HINT_RE = /color|background|border|shadow|fill|stroke/i;
-
-  function inspectInlineAttributes(el, tokens) {
+  function inspectSingleInlineElement(el, tokens) {
+    if (!el || el.nodeType !== 1 || el instanceof SVGElement) return;
     let rawBg = "";
     let rawBgImg = "";
     let rawFg = "";
     let rawBd = "";
-    const isCanvasEl = el === document.documentElement || el === document.body || el.id === "app" || el.id === "__next" || el.id === "root";
+    const isCanvasEl = el === document.documentElement || el === document.body;
     const bgRole = isCanvasEl ? "bg-canvas" : "bg";
 
     if (el.hasAttribute("bgcolor")) {
@@ -1794,7 +1904,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
     if (rawBg || rawBgImg || rawFg || rawBd) {
       const gid = getOrCreateGuardId(rawBg, bgRole, rawBgImg, rawFg, rawBd);
-      if (el.getAttribute("data-zld-inl") !== gid) {
+      if (gid && el.getAttribute("data-zld-inl") !== gid) {
         el.setAttribute("data-zld-inl", gid);
       }
     } else if (el.hasAttribute("data-zld-inl")) {
@@ -1802,217 +1912,48 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     }
   }
 
-  function inspectElement(el, tokens) {
-    if (!el || el.nodeType !== 1) return;
-    const tag = el.tagName;
-    if (SKIP_SCAN_TAGS.has(tag)) return;
-
-    if (tag === "IMG") {
-      inspectSvgImageLogo(el);
-      return;
-    }
-
-    if (tag === "SVG" || tag === "svg") {
-      inspectSvgElement(el);
-      return;
-    }
-
-    if (el instanceof SVGElement || SVG_SHAPE_TAGS.has(tag)) return;
-
-    if (el.shadowRoot) registerShadowRoot(el.shadowRoot);
-
-    inspectInlineAttributes(el, tokens);
-
-    if (el.hasAttribute("data-zld-fb")) return;
-
-    let cs;
-    try {
-      cs = getComputedStyle(el);
-    } catch {
-      return;
-    }
-    if (!cs || cs.display === "none" || cs.visibility === "hidden") return;
-
-    const isCanvasEl = el === document.documentElement || el === document.body || el.id === "app" || el.id === "__next" || el.id === "root" || tag === "MAIN";
-    const bgRole = isCanvasEl ? "bg-canvas" : "bg";
-
-    let fbBg = "";
-    let fbBgImg = "";
-    let fbFg = "";
-    let fbBd = "";
-
-    const bgStr = cs.backgroundColor;
-    if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent") {
-      const bgParsed = parseColor(bgStr);
-      if (bgParsed && bgParsed.a >= 0.16) {
-        const bgLum = relativeLuminance(bgParsed.r, bgParsed.g, bgParsed.b);
-        if (bgLum >= 0.42 && !isTinyDecorativeLeaf(el)) {
-          if (el.getRootNode() instanceof ShadowRoot) {
-            el.setAttribute("data-zld-sbg", "1");
-            return;
-          }
-          fbBg = bgStr;
-        }
-      }
-    }
-
-    const bgImg = cs.backgroundImage;
-    if (bgImg && bgImg !== "none" && !bgImg.includes("url(") && bgImg.includes("gradient(")) {
-      if (transformGradientOrMulti(bgImg, bgRole, latestVarMap, null, tokens, location.href)) {
-        fbBgImg = bgImg;
-      }
-    }
-
-    if (hasDirectText(el) || FORM_CONTROL_TAGS.has(tag)) {
-      const fgStr = cs.color;
-      if (fgStr) {
-        const fgParsed = parseColor(fgStr);
-        if (fgParsed && fgParsed.a >= 0.25) {
-          const fgLum = relativeLuminance(fgParsed.r, fgParsed.g, fgParsed.b);
-          if (fgLum < 0.34) {
-            const hasPhotoBg = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent");
-            if (!hasPhotoBg) {
-              if (el.getRootNode() instanceof ShadowRoot) {
-                el.setAttribute("data-zld-sfg", "1");
-              } else {
-                fbFg = fgStr;
-              }
-            }
-          }
-        }
-      }
-    }
-
-    const btStr = cs.borderTopColor;
-    if (btStr && btStr !== "rgba(0, 0, 0, 0)" && btStr !== "transparent" && parseFloat(cs.borderTopWidth) > 0) {
-      const bdParsed = parseColor(btStr);
-      if (bdParsed && bdParsed.a >= 0.35 && relativeLuminance(bdParsed.r, bdParsed.g, bdParsed.b) >= 0.55) {
-        fbBd = btStr;
-      }
-    }
-
-    if (fbBg || fbBgImg || fbFg || fbBd) {
-      const gid = getOrCreateGuardId(fbBg, bgRole, fbBgImg, fbFg, fbBd);
-      el.setAttribute("data-zld-fb", gid);
-    }
-  }
-
-  // Budgeted incremental queue — <= 4ms per frame slice, 0% CPU during scroll!
-  const scanQueue = [];
-
-  function enqueueElementTree(root) {
+  // Uses Blink's native C++ attribute index (`[style], [bgcolor], font[color]`) -> < 0.3ms, 0 full-DOM traversal!
+  function scanInlineAndSvgAssets(root, tokens) {
     if (!root) return;
     if (root.nodeType === 1) {
-      if (!inspectedElements.has(root)) {
-        inspectedElements.add(root);
-        scanQueue.push(root);
+      if (root.hasAttribute("style") || root.hasAttribute("bgcolor") || root.tagName === "FONT") {
+        inspectSingleInlineElement(root, tokens);
       }
       if (root.shadowRoot) registerShadowRoot(root.shadowRoot);
     }
     if (!root.querySelectorAll) return;
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-    let node = walker.nextNode();
-    while (node) {
-      if (!inspectedElements.has(node)) {
-        inspectedElements.add(node);
-        scanQueue.push(node);
-      }
-      if (node.shadowRoot) registerShadowRoot(node.shadowRoot);
-      node = walker.nextNode();
+
+    const styled = root.querySelectorAll("[style], [bgcolor], font[color]");
+    for (let i = 0; i < styled.length; i++) {
+      inspectSingleInlineElement(styled[i], tokens);
     }
+
+    rescueSvgImgElements(root, tokens);
   }
 
-  function flushScanSlice() {
-    guardFrameId = null;
-    guardIdleId = null;
-    if (!smartEngineActive) {
-      scanQueue.length = 0;
-      pendingScanRoots.clear();
-      return;
-    }
-
-    if (pendingScanRoots.size > 0) {
-      for (const r of pendingScanRoots) {
-        enqueueElementTree(r);
-      }
-      pendingScanRoots.clear();
-    }
-
-    if (scanQueue.length === 0) return;
-
-    const tokens = computePaletteTokens(currentEffective);
-    const deadline = performance.now() + 4.0;
-    while (scanQueue.length > 0 && performance.now() < deadline) {
-      const el = scanQueue.shift();
-      if (el && el.isConnected) {
-        inspectElement(el, tokens);
-      }
-    }
-
-    if (scanQueue.length > 0) {
-      scheduleGuardDrain(false);
-    }
-  }
-
-  function scheduleGuardDrain(immediate = true) {
-    if (guardFrameId || guardIdleId) return;
-    if (immediate) {
-      guardFrameId = requestAnimationFrame(flushScanSlice);
-    } else if (typeof requestIdleCallback === "function") {
-      guardIdleId = requestIdleCallback(flushScanSlice, { timeout: 120 });
-    } else {
-      guardFrameId = requestAnimationFrame(flushScanSlice);
-    }
-  }
-
-  function queueSubtreeScan(root) {
-    if (!smartEngineActive || !root) return;
-    pendingScanRoots.add(root);
-    scheduleGuardDrain(true);
-  }
-
-  function clearComputedFallbacksAndRescan() {
+  function clearAllInlineAndSvgMarks() {
     if (!document.documentElement) return;
-    const marked = document.querySelectorAll("[data-zld-fb]");
-    for (let i = 0; i < marked.length; i++) {
-      marked[i].removeAttribute("data-zld-fb");
-    }
-    inspectedElements = new WeakSet();
-    scanQueue.length = 0;
-    if (document.body) queueSubtreeScan(document.body);
-  }
-
-  function clearAllGuardMarks() {
-    if (!document.documentElement) return;
-    const marked = document.querySelectorAll("[data-zld-inl], [data-zld-fb], [data-zld-svgf], [data-zld-svgs], [data-zld-svglogo]");
+    const marked = document.querySelectorAll("[data-zld-inl]");
     for (let i = 0; i < marked.length; i++) {
       marked[i].removeAttribute("data-zld-inl");
-      marked[i].removeAttribute("data-zld-fb");
-      marked[i].removeAttribute("data-zld-svgf");
-      marked[i].removeAttribute("data-zld-svgs");
-      marked[i].removeAttribute("data-zld-svglogo");
+    }
+    const swappedImgs = document.querySelectorAll("img[data-zld-orig-src]");
+    for (let i = 0; i < swappedImgs.length; i++) {
+      const orig = swappedImgs[i].getAttribute("data-zld-orig-src");
+      if (orig) swappedImgs[i].setAttribute("src", orig);
+      swappedImgs[i].removeAttribute("data-zld-orig-src");
     }
     for (let i = 0; i < trackedShadowRefs.length; i++) {
       const sr = trackedShadowRefs[i].deref();
       if (!sr) continue;
       const shadowStyle = sr.querySelector && sr.querySelector("style[data-zld-shadow]");
       if (shadowStyle) shadowStyle.remove();
-      const sbg = sr.querySelectorAll && sr.querySelectorAll("[data-zld-sbg], [data-zld-sfg]");
-      if (sbg) {
-        for (let j = 0; j < sbg.length; j++) {
-          sbg[j].removeAttribute("data-zld-sbg");
-          sbg[j].removeAttribute("data-zld-sfg");
-        }
-      }
     }
-    inspectedElements = new WeakSet();
-    scanQueue.length = 0;
-    pendingScanRoots.clear();
   }
 
-  // ---------- Watchers & Lifecycle ----------
+  // ---------- Low-Overhead Lifecycle & Watcher ----------
 
-  function scheduleSmartRebuild(delayMs = 60) {
+  function scheduleSmartRebuild(delayMs = 70) {
     if (rebuildTimer) clearTimeout(rebuildTimer);
     rebuildTimer = setTimeout(() => {
       rebuildTimer = null;
@@ -2034,10 +1975,25 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
   function startStyleWatcher() {
     if (docObserver || !document.documentElement) return;
+    const pendingInlineNodes = new Set();
+
+    const flushInlineBatch = () => {
+      inlineScanTimer = null;
+      if (!smartEngineActive || pendingInlineNodes.size === 0) {
+        pendingInlineNodes.clear();
+        return;
+      }
+      const tokens = computePaletteTokens(currentEffective);
+      for (const n of pendingInlineNodes) {
+        if (n && n.isConnected) scanInlineAndSvgAssets(n, tokens);
+      }
+      pendingInlineNodes.clear();
+    };
+
     docObserver = new MutationObserver((mutations) => {
       if (!smartEngineActive) return;
       let needsSheetRebuild = false;
-      let sawElementAddOrClassChange = false;
+      let sawAddedElement = false;
 
       for (let i = 0; i < mutations.length; i++) {
         const m = mutations[i];
@@ -2051,69 +2007,57 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
               needsSheetRebuild = true;
               if (node.tagName === "LINK") {
                 node.addEventListener("load", () => {
-                  if (smartEngineActive) {
-                    clearComputedFallbacksAndRescan();
-                    scheduleSmartRebuild(20);
-                  }
+                  if (smartEngineActive) scheduleSmartRebuild(25);
                 }, { once: true });
               }
             } else {
-              sawElementAddOrClassChange = true;
+              sawAddedElement = true;
+              if (node.shadowRoot) registerShadowRoot(node.shadowRoot);
               if (node.querySelector && node.querySelector('style, link[rel*="stylesheet" i]')) {
                 needsSheetRebuild = true;
               }
-              pendingScanRoots.add(node);
+              if (
+                node.hasAttribute("style") ||
+                node.tagName === "IMG" ||
+                (node.querySelector && node.querySelector('[style], [bgcolor], img[src*=".svg" i]'))
+              ) {
+                pendingInlineNodes.add(node);
+              }
             }
           }
           for (let j = 0; j < m.removedNodes.length; j++) {
-            const rNode = m.removedNodes[j];
-            if (isSheetElement(rNode)) needsSheetRebuild = true;
+            if (isSheetElement(m.removedNodes[j])) needsSheetRebuild = true;
           }
         } else if (m.type === "attributes") {
           const target = m.target;
-          if (!target || target.nodeType !== 1) continue;
-          if (target.id && target.id.startsWith("zld-")) continue;
-
-          if (m.attributeName === "style") {
-            const st = target.getAttribute("style") || "";
-            if (st.includes("--") && (target === document.documentElement || target === document.body)) {
-              needsSheetRebuild = true;
-            }
-            if (INLINE_COLOR_HINT_RE.test(st) || target.hasAttribute("data-zld-inl")) {
-              inspectedElements.delete(target);
-              pendingScanRoots.add(target);
-            }
-          } else if (m.attributeName === "class" || m.attributeName === "bgcolor") {
-            sawElementAddOrClassChange = true;
-            if (target.hasAttribute("data-zld-fb")) target.removeAttribute("data-zld-fb");
-            inspectedElements.delete(target);
-            pendingScanRoots.add(target);
-          }
-        } else if (m.type === "characterData") {
-          const p = m.target && m.target.parentNode;
-          if (p && p.nodeType === 1 && p.tagName === "STYLE" && !(p.id && p.id.startsWith("zld-"))) {
+          if (!target || target.nodeType !== 1 || (target.id && target.id.startsWith("zld-"))) continue;
+          const st = target.getAttribute("style") || "";
+          if (st.includes("--") && (target === document.documentElement || target === document.body)) {
             needsSheetRebuild = true;
+          }
+          if (INLINE_COLOR_HINT_RE.test(st) || target.hasAttribute("data-zld-inl")) {
+            pendingInlineNodes.add(target);
           }
         }
       }
 
-      if (!needsSheetRebuild && sawElementAddOrClassChange && hasCssInJsRuleChanges()) {
+      if (!needsSheetRebuild && sawAddedElement && hasCssInJsRuleChanges()) {
         needsSheetRebuild = true;
       }
-
       if (needsSheetRebuild) {
-        scheduleSmartRebuild(45);
+        scheduleSmartRebuild(60);
       }
-      if (pendingScanRoots.size > 0) {
-        scheduleGuardDrain(true);
+      if (pendingInlineNodes.size > 0 && !inlineScanTimer) {
+        inlineScanTimer = setTimeout(flushInlineBatch, 80);
       }
     });
 
+    // Notice: NO `characterData`, NO `"class"` attribute watching -> minimal V8 heap & 0 ticker churn!
     docObserver.observe(document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["style", "class", "bgcolor"]
+      attributeFilter: ["style"]
     });
   }
 
@@ -2123,23 +2067,19 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       clearTimeout(rebuildTimer);
       rebuildTimer = null;
     }
-    if (guardFrameId) {
-      cancelAnimationFrame(guardFrameId);
-      guardFrameId = null;
-    }
-    if (guardIdleId && typeof cancelIdleCallback === "function") {
-      cancelIdleCallback(guardIdleId);
-      guardIdleId = null;
+    if (inlineScanTimer) {
+      clearTimeout(inlineScanTimer);
+      inlineScanTimer = null;
     }
     if (docObserver) {
       docObserver.disconnect();
       docObserver = null;
     }
-    const smartEl = document.getElementById(SMART_STYLE_ID);
-    if (smartEl) smartEl.remove();
-    const guardEl = document.getElementById(GUARD_STYLE_ID);
-    if (guardEl) guardEl.remove();
-    clearAllGuardMarks();
+    for (const id of [SMART_STYLE_ID, ICON_STYLE_ID, GUARD_STYLE_ID]) {
+      const el = document.getElementById(id);
+      if (el) el.remove();
+    }
+    clearAllInlineAndSvgMarks();
   }
 
   // ---------- Core DOM Application ----------
@@ -2165,8 +2105,8 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     root.removeAttribute("data-zld-canvas");
     root.removeAttribute("data-zld-crisp");
     root.style.removeProperty("--zld-surface-base");
+    root.style.removeProperty("--zld-surface-well");
     root.style.removeProperty("--zld-surface-elevated");
-    root.style.removeProperty("--zld-surface-subtle");
     root.style.removeProperty("--zld-border");
     root.style.removeProperty("--zld-fg-primary");
     root.style.removeProperty("--zld-fg-muted");
@@ -2182,8 +2122,8 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     const tokens = computePaletteTokens(settings);
 
     root.style.setProperty("--zld-surface-base", tokens.surfaceBase);
+    root.style.setProperty("--zld-surface-well", tokens.surfaceWell);
     root.style.setProperty("--zld-surface-elevated", tokens.surfaceElevated);
-    root.style.setProperty("--zld-surface-subtle", tokens.surfaceSubtle);
     root.style.setProperty("--zld-border", tokens.border);
     root.style.setProperty("--zld-fg-primary", tokens.fgPrimary);
     root.style.setProperty("--zld-fg-muted", tokens.fgMuted);
@@ -2227,18 +2167,17 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     const root = document.documentElement;
     if (!root || !document.body) return false;
 
-    if (!IS_TOP_FRAME && window.innerWidth <= 4 && window.innerHeight <= 4) {
+    if (!IS_TOP_FRAME && window.innerWidth <= 10 && window.innerHeight <= 10) {
       return true;
     }
 
     const prevMode = root.getAttribute("data-zld");
-    const coreEl = document.getElementById(CORE_STYLE_ID);
-    const smartEl = document.getElementById(SMART_STYLE_ID);
-    const guardEl = document.getElementById(GUARD_STYLE_ID);
+    const styleEls = [CORE_STYLE_ID, SMART_STYLE_ID, ICON_STYLE_ID, GUARD_STYLE_ID]
+      .map((id) => document.getElementById(id))
+      .filter(Boolean);
+
     if (prevMode) root.removeAttribute("data-zld");
-    if (coreEl) coreEl.disabled = true;
-    if (smartEl) smartEl.disabled = true;
-    if (guardEl) guardEl.disabled = true;
+    for (const s of styleEls) s.disabled = true;
 
     let isDark = false;
     try {
@@ -2247,7 +2186,6 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       const metaDarkOnly = metaContent === "dark";
 
       const rootBodyLum = findEffectiveOpaqueBgLuminance(document.body);
-
       const appContainers = [
         document.querySelector("#__next"),
         document.querySelector("#root"),
@@ -2291,16 +2229,13 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       isDark = false;
     }
 
-    if (coreEl) coreEl.disabled = false;
-    if (smartEl) smartEl.disabled = false;
-    if (guardEl) guardEl.disabled = false;
+    for (const s of styleEls) s.disabled = false;
     if (prevMode) root.setAttribute("data-zld", prevMode);
     return isDark;
   }
 
   function migrateConfig(cfg) {
     if (!cfg || (cfg.schemaVersion || 1) >= SCHEMA_VERSION) return cfg;
-    // Upgrade to v4 calibrated eye-comfort defaults while preserving per-site manual on/off switches
     const cleanedSites = {};
     for (const [host, s] of Object.entries(cfg.sites || {})) {
       if (!s || typeof s !== "object") continue;
@@ -2369,7 +2304,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         void chrome.runtime.lastError;
       });
     } catch {
-      // Ignore orphaned content script context
+      // Ignore orphaned context
     }
   }
 
@@ -2438,24 +2373,16 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     });
   }
 
-  // 1. Pre-paint cache (0ms, zero white flash)
   applyFastCacheSync();
-
-  // 2. Load config
   loadAndApply();
 
-  // 3. Post-load + hydration + SPA route change hooks (zero scroll polling!)
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {
       runPostLoadTasks();
-      setTimeout(() => { if (smartEngineActive) rebuildSmartCss(); }, 300);
-      setTimeout(() => { if (smartEngineActive) rebuildSmartCss(); }, 1100);
+      setTimeout(() => { if (smartEngineActive) rebuildSmartCss(); }, 350);
     }, { once: true });
     window.addEventListener("load", () => {
-      if (smartEngineActive) {
-        clearComputedFallbacksAndRescan();
-        rebuildSmartCss();
-      }
+      if (smartEngineActive) rebuildSmartCss();
     }, { once: true });
   } else {
     runPostLoadTasks();
@@ -2463,19 +2390,14 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
   if ("navigation" in window && window.navigation && typeof window.navigation.addEventListener === "function") {
     window.navigation.addEventListener("navigatesuccess", () => {
-      if (smartEngineActive) {
-        scheduleSmartRebuild(90);
-        if (document.body) queueSubtreeScan(document.body);
-      }
+      if (smartEngineActive) scheduleSmartRebuild(100);
     });
   }
 
-  // 4. Cross-tab sync
   chrome.storage.onChanged.addListener((_changes, area) => {
     if (area === "local") loadAndApply();
   });
 
-  // 5. Popup / shortcut messaging
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || !msg.type) return;
     if (msg.type === "GET_STATE") {

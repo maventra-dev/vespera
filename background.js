@@ -1,29 +1,29 @@
-// background.js — Vespera Service Worker (Low-Memory LRU)
+// background.js — Vespera Service Worker (Ultra-Low Memory LRU)
 "use strict";
 
-const cssCache = new Map(); // url -> { css, bytes }
-const MAX_CACHE_ENTRIES = 35;
-const MAX_CSS_BYTES = 5_000_000;
-const MAX_TOTAL_CACHE_BYTES = 10_000_000; // Strict ~10 MB total RAM ceiling across all tabs
+const assetCache = new Map(); // url -> { text, bytes }
+const MAX_CACHE_ENTRIES = 45;
+const MAX_SINGLE_BYTES = 5_000_000;
+const MAX_TOTAL_CACHE_BYTES = 8_000_000; // Strict ~8 MB total RAM ceiling
 let totalCachedBytes = 0;
 
-function cacheStylesheet(url, text) {
+function putCache(url, text) {
   const bytes = text.length * 2;
-  if (bytes > MAX_CSS_BYTES || bytes > MAX_TOTAL_CACHE_BYTES) return;
+  if (bytes > MAX_SINGLE_BYTES || bytes > MAX_TOTAL_CACHE_BYTES) return;
 
-  if (cssCache.has(url)) {
-    totalCachedBytes -= cssCache.get(url).bytes;
-    cssCache.delete(url);
+  if (assetCache.has(url)) {
+    totalCachedBytes -= assetCache.get(url).bytes;
+    assetCache.delete(url);
   }
 
-  while (cssCache.size >= MAX_CACHE_ENTRIES || (totalCachedBytes + bytes > MAX_TOTAL_CACHE_BYTES && cssCache.size > 0)) {
-    const oldestKey = cssCache.keys().next().value;
-    const oldest = cssCache.get(oldestKey);
+  while (assetCache.size >= MAX_CACHE_ENTRIES || (totalCachedBytes + bytes > MAX_TOTAL_CACHE_BYTES && assetCache.size > 0)) {
+    const oldestKey = assetCache.keys().next().value;
+    const oldest = assetCache.get(oldestKey);
     totalCachedBytes -= oldest ? oldest.bytes : 0;
-    cssCache.delete(oldestKey);
+    assetCache.delete(oldestKey);
   }
 
-  cssCache.set(url, { css: text, bytes });
+  assetCache.set(url, { text, bytes });
   totalCachedBytes += bytes;
 }
 
@@ -48,13 +48,15 @@ function updateBadge(tabId, state) {
   }
 }
 
-async function fetchStylesheetText(url) {
-  const headers = { Accept: "text/css,*/*;q=0.1" };
+async function fetchTextAsset(url, isSvg) {
+  const headers = {
+    Accept: isSvg ? "image/svg+xml,text/xml,*/*;q=0.1" : "text/css,*/*;q=0.1"
+  };
   try {
     const res = await fetch(url, { credentials: "omit", cache: "force-cache", headers });
     if (res.ok) return await res.text();
   } catch {
-    // Retry below with credentials included for cookie/CDN-gated assets
+    // Fallback with credentials for cookie-gated CDN assets
   }
   const retryRes = await fetch(url, { credentials: "include", cache: "default", headers });
   if (!retryRes.ok) throw new Error("HTTP " + retryRes.status);
@@ -84,30 +86,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
-  if (msg.type === "FETCH_CSS" && typeof msg.url === "string") {
+  if ((msg.type === "FETCH_CSS" || msg.type === "FETCH_SVG") && typeof msg.url === "string") {
     const url = msg.url;
     if (!url.startsWith("http://") && !url.startsWith("https://")) {
       sendResponse({ ok: false });
       return;
     }
 
-    if (cssCache.has(url)) {
-      const hit = cssCache.get(url);
-      // Refresh LRU order
-      cssCache.delete(url);
-      cssCache.set(url, hit);
-      sendResponse({ ok: true, css: hit.css });
+    const isSvg = msg.type === "FETCH_SVG";
+    const maxBytes = isSvg ? 130_000 : MAX_SINGLE_BYTES;
+
+    if (assetCache.has(url)) {
+      const hit = assetCache.get(url);
+      assetCache.delete(url);
+      assetCache.set(url, hit);
+      sendResponse({ ok: true, css: hit.text, text: hit.text });
       return;
     }
 
-    fetchStylesheetText(url)
+    fetchTextAsset(url, isSvg)
       .then((text) => {
-        if (typeof text !== "string" || text.length * 2 > MAX_CSS_BYTES) {
+        if (typeof text !== "string" || text.length * 2 > maxBytes) {
           sendResponse({ ok: false });
           return;
         }
-        cacheStylesheet(url, text);
-        sendResponse({ ok: true, css: text });
+        putCache(url, text);
+        sendResponse({ ok: true, css: text, text });
       })
       .catch(() => {
         sendResponse({ ok: false });

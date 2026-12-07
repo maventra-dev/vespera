@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Vespera — Zero-Lag Dark Mode",
   "short_name": "Vespera",
-  "version": "2.2.1",
-  "description": "Eye-comfortable, zero-lag, 100% ClearType-sharp universal dark mode for Chrome, Brave, Edge & Vivaldi.",
+  "version": "2.3.0",
+  "description": "Ultra-low RAM, eye-comfortable, 100% ClearType-sharp universal dark mode for Chrome, Brave, Edge & Vivaldi.",
   "permissions": [
     "storage",
     "activeTab"

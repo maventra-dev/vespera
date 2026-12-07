@@ -2,7 +2,7 @@
 (() => {
   "use strict";
 
-  const SCHEMA_VERSION = 4;
+  const SCHEMA_VERSION = 5;
   const DEFAULT_LANG = (navigator.language || "").toLowerCase().startsWith("tr") ? "tr" : "en";
 
   const I18N = {
@@ -97,8 +97,8 @@
     defaults: {
       mode: "smart",
       bgTone: 0,
-      fgTone: 84,
-      warmth: 6,
+      fgTone: 79,
+      warmth: 5,
       dimImages: true,
       crispFonts: false,
       protectMedia: true,
