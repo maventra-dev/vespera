@@ -545,15 +545,23 @@
               }
             }
           }
+        } else if (fn === "light-dark") {
+          const segs = splitTopCommas(inner);
+          if (segs.length === 2 && !segs[1].includes("var(")) {
+            res = isTransparentKw(segs[1])
+              ? { r: 0, g: 0, b: 0, a: 0, alphaExpr: null }
+              : parseColor(segs[1]);
+          }
         } else if (fn === "color-mix") {
           const segs = splitTopCommas(inner);
           if (segs.length === 3 && !inner.includes("var(") && !/currentcolor/i.test(inner)) {
+            const parseStopColor = (tk) => isTransparentKw(tk) ? { r: 0, g: 0, b: 0, a: 0, alphaExpr: null } : parseColor(tk);
             const parseStop = (seg) => {
               const tks = splitTopSpaces(seg);
-              if (tks.length === 1) return { c: parseColor(tks[0]), p: null };
+              if (tks.length === 1) return { c: parseStopColor(tks[0]), p: null };
               if (tks.length === 2) {
-                if (tks[1].endsWith("%")) return { c: parseColor(tks[0]), p: parseFloat(tks[1]) / 100 };
-                if (tks[0].endsWith("%")) return { c: parseColor(tks[1]), p: parseFloat(tks[0]) / 100 };
+                if (tks[1].endsWith("%")) return { c: parseStopColor(tks[0]), p: parseFloat(tks[1]) / 100 };
+                if (tks[0].endsWith("%")) return { c: parseStopColor(tks[1]), p: parseFloat(tks[0]) / 100 };
               }
               return null;
             };
@@ -649,6 +657,10 @@
     const hRad = C > 1e-6 ? Math.atan2(ob, oa) : 0;
 
     if (role === "bg" || role === "bg-canvas") {
+      // Preserve subtle white glass/hover highlights (`rgba(255,255,255,0.04..0.16)`) instead of crushing them invisible
+      if (!inGradient && !c.alphaExpr && c.a <= 0.16 && L >= 0.85 && C < 0.03) {
+        return `rgba(255,255,255,${Number(clamp(c.a * 0.65, 0.03, 0.11).toFixed(3))})`;
+      }
       // Preserve genuinely dark surfaces & rich brand buttons (#5d3ebc purple, #1d4ed8 blue, #ff6000 orange, #1e293b dark)
       if (L < 0.50 || (L < 0.72 && C >= 0.115)) {
         // Calm overly glaring neon brand badges (e.g. bright #00e676 / #facc15) while keeping Trendyol #ff6000 vibrant
@@ -722,19 +734,29 @@
         outL = clamp(0.755 + (0.65 - Math.min(L, 0.65)) * 0.08, 0.72, 0.83);
       }
       const [r, g, b] = oklchToRgb(outL, outC, outH);
-      return formatRgb(r, g, b, c.a, c.alphaExpr);
+      const outA = (!c.alphaExpr && c.a >= 0.12 && c.a < 0.50) ? clamp(c.a + 0.22, 0.45, 0.62) : c.a;
+      return formatRgb(r, g, b, outA, c.alphaExpr);
     }
 
     if (role === "border") {
-      if (L >= 0.62) {
-        const outH = C < 0.04 ? tokens.bgRad : hRad;
-        const outC = C < 0.04 ? tokens.bgC * 1.15 : clamp(C * 0.45, 0.02, 0.06);
-        const outL = tokens.borderL + (1 - L) * 0.08;
-        const [r, g, b] = oklchToRgb(clamp(outL, 0.25, 0.46), outC, outH);
+      // Translucent light/dark hairlines (`rgba(0,0,0,0.08..0.28)` & `rgba(255,255,255,0.08..0.28)`) -> crisp dark hairlines!
+      if (!c.alphaExpr && c.a <= 0.30 && C < 0.04) {
+        if (L <= 0.35 || L >= 0.80) {
+          return `rgba(255,255,255,${Number(clamp(c.a * 0.90, 0.07, 0.17).toFixed(3))})`;
+        }
+      }
+      // Map ALL neutral mid-gray & light borders (L >= 0.42: catches #737373, #6b7280, #71717a, #808080, #d4d4d4, #e5e7eb, #fff!)
+      if (L >= 0.62 || (C < 0.045 && L >= 0.42)) {
+        const outH = C < 0.045 ? tokens.bgRad : hRad;
+        const outC = C < 0.045 ? tokens.bgC * 1.15 : clamp(C * 0.45, 0.02, 0.06);
+        const outL = L >= 0.62
+          ? tokens.borderL + (1 - L) * 0.07
+          : tokens.borderL + clamp((0.62 - L) * 0.12, 0, 0.045);
+        const [r, g, b] = oklchToRgb(clamp(outL, 0.23, 0.41), outC, outH);
         return formatRgb(r, g, b, c.a, c.alphaExpr);
       }
       if (L < 0.20) {
-        const [r, g, b] = oklchToRgb(clamp(tokens.borderL + 0.02, 0.28, 0.45), tokens.bgC * 1.15, tokens.bgRad);
+        const [r, g, b] = oklchToRgb(clamp(tokens.borderL + 0.015, 0.24, 0.40), tokens.bgC * 1.15, tokens.bgRad);
         return formatRgb(r, g, b, c.a, c.alphaExpr);
       }
       // Tone down hyper-saturated orange/magenta wireframe borders slightly so card grids stay calm
@@ -971,7 +993,7 @@
     "counter-style", "view-transition", "position-try", "font-palette-values"
   ]);
 
-  const COLOR_TOKEN_RE = /#[0-9a-fA-F]{3,8}\b|(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color-mix|color)\([^()]*(?:\([^()]*\)[^()]*)*\)|\b(?:transparent|white|snow|ivory|ghostwhite|whitesmoke|aliceblue|azure|beige|cornsilk|floralwhite|honeydew|lavender|lavenderblush|lemonchiffon|linen|mintcream|mistyrose|oldlace|papayawhip|seashell|lightgray|lightgrey|gainsboro|silver|black|dimgray|dimgrey|darkgray|darkgrey|gray|grey|slategray|slategrey|darkslategray|darkslategrey|canvas|window|field|buttonface|canvastext|windowtext|fieldtext|buttontext)\b/gi;
+  const COLOR_TOKEN_RE = /#[0-9a-fA-F]{3,8}\b|(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color-mix|light-dark|color)\([^()]*(?:\([^()]*\)[^()]*)*\)|\b(?:transparent|white|snow|ivory|ghostwhite|whitesmoke|aliceblue|azure|beige|cornsilk|floralwhite|honeydew|lavender|lavenderblush|lemonchiffon|linen|mintcream|mistyrose|oldlace|papayawhip|seashell|lightgray|lightgrey|gainsboro|silver|black|dimgray|dimgrey|darkgray|darkgrey|gray|grey|slategray|slategrey|darkslategray|darkslategrey|canvas|window|field|buttonface|canvastext|windowtext|fieldtext|buttontext)\b/gi;
 
   const NON_COLOR_KW_RE = /^(?:none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset|thin|medium|thick|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|border-box|padding-box|content-box|text|auto|contain|cover|left|right|top|bottom|center|px|em|rem|vh|vw|svh|dvh|vmin|vmax|ch|ex|cm|mm|in|pt|pc|deg|rad|turn|grad|s|ms|currentcolor|inherit|initial|unset|revert|revert-layer)$/i;
 
@@ -1104,7 +1126,7 @@
     if (!val) return null;
     const stripped = val.replace(CSS_URL_GLOBAL_RE, " ").trim();
     if (!stripped) return null;
-    const parts = stripped.match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color-mix|color|var)\([^()]*(?:\([^()]*\)[^()]*)*\)|#[0-9a-fA-F]{3,8}\b|[a-zA-Z]+/gi);
+    const parts = stripped.match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color-mix|light-dark|color|var)\([^()]*(?:\([^()]*\)[^()]*)*\)|#[0-9a-fA-F]{3,8}\b|[a-zA-Z]+/gi);
     if (!parts) return null;
     for (let i = parts.length - 1; i >= 0; i--) {
       const p = parts[i];
@@ -1130,17 +1152,22 @@
   function transformShadow(raw, varMap, localVars, tokens) {
     if (!raw || raw === "none") return null;
     const resolved = resolveVars(raw, varMap, localVars);
-    const hasInsetOrRing = /\binset\b/i.test(resolved) || /0(?:px)?\s+0(?:px)?\s+0(?:px)?\s+\d+/i.test(resolved);
+    const isInsetFill = /\binset\b/i.test(resolved);
+    const isRing = /0(?:px)?\s+0(?:px)?\s+0(?:px)?\s+(?:calc\(|\d)/i.test(resolved);
     let changed = false;
     const replaced = resolved.replace(COLOR_TOKEN_RE, (tok) => {
       if (tok.toLowerCase() === "transparent") return tok;
       const c = parseColor(tok);
       if (!c) return tok;
-      const [L] = rgbToOklab(c.r, c.g, c.b);
-      if (hasInsetOrRing && c.a >= 0.45 && L >= 0.72) {
+      const [L, oa, ob] = rgbToOklab(c.r, c.g, c.b);
+      const C = Math.hypot(oa, ob);
+      if (isRing && c.a >= 0.08 && (L >= 0.44 || (C < 0.04 && c.a <= 0.30))) {
+        const next = transformColor(tok, "border", tokens, false);
+        if (next) { changed = true; return next; }
+      } else if (isInsetFill && c.a >= 0.35 && L >= 0.62) {
         const next = transformColor(tok, "bg", tokens, false);
         if (next) { changed = true; return next; }
-      } else if (!hasInsetOrRing && L >= 0.84 && c.a >= 0.10) {
+      } else if (!isRing && !isInsetFill && L >= 0.80 && c.a >= 0.08) {
         changed = true;
         return `rgba(0,0,0,${Number(Math.min(c.a * 1.25, 0.28).toFixed(2))})`;
       }

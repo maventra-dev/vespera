@@ -35,7 +35,7 @@ Rewritten completely from scratch for speed, perceptual color consistency, and t
 ## Installation
 
 ### Option A — From GitHub Releases
-1. Download **`vespera-v4.0.0-chrome-mv3.zip`** from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it.
+1. Download **`vespera-v4.1.0-chrome-mv3.zip`** from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it.
 2. Open `chrome://extensions` (`brave://extensions` / `edge://extensions`).
 3. Enable **Developer mode** and click **Load unpacked**.
 
