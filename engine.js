@@ -997,8 +997,12 @@
 
   const NON_COLOR_KW_RE = /^(?:none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset|thin|medium|thick|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|border-box|padding-box|content-box|text|auto|contain|cover|left|right|top|bottom|center|px|em|rem|vh|vw|svh|dvh|vmin|vmax|ch|ex|cm|mm|in|pt|pc|deg|rad|turn|grad|s|ms|currentcolor|inherit|initial|unset|revert|revert-layer)$/i;
 
-  const DARK_SEL_RE = /(?:^|[\s>+~,(])(?:\.dark|\.theme-dark|\.dark-theme|\.night-mode)(?![-\w])|\[data-(?:[a-z0-9]+-)?(?:theme|color-scheme|color-mode|mode)=["']?dark["']?\]/i;
+  const DARK_SEL_RE = /(?:\.dark|\.theme-dark(?:__forced)?|\.dark-theme|\.night-mode)(?![-\w])|\[data-(?:[a-z0-9]+-)?(?:theme|color-scheme|color-mode|mode)=["']?dark["']?\]/i;
+  const LIGHT_OVERRIDE_RE = /(?:\.light|\.theme-light(?:__forced)?|\.light-theme)(?![-\w])|\[data-(?:[a-z0-9]+-)?(?:theme|color-scheme|color-mode|mode)=["']?light["']?\]/i;
+  const HIGH_CONTRAST_RE = /high[-_]?contrast/i;
+  const CSS_RESET_KW_RE = /^(?:unset|initial|inherit|revert|revert-layer)$/i;
   const ROOT_SEL_RE = /(?:^|,\s*)(?::root|html|body|:host|\*|#app|#__next|#__nuxt|#root|\[data-(?:[a-z0-9]+-)?(?:theme|color-scheme|color-mode)=["']?light["']?\]|\.(?:light|theme-light|light-theme)(?![-\w]))(?=$|[\s>+~,:.[])/i;
+  const ROOT_BRANCH_RE = /^\s*(?::root|html|body|:host|\*|#app|#__next|#__nuxt|#root|\[data-(?:[a-z0-9]+-)?(?:theme|color-scheme|color-mode)=["']?light["']?\]|\.(?:light|theme-light|light-theme)(?![-\w]))(?:[.#[:][^\s>+~]*)*\s*$/i;
   const CANVAS_SEL_RE = /^\s*(?::root|html|body)(?:\.[a-z0-9_-]+|\[[^\]]+\])*\s*(?:,\s*(?::root|html|body)(?:\.[a-z0-9_-]+|\[[^\]]+\])*\s*)*$/i;
   const SWITCH_KNOB_SEL_RE = /(?:switch|toggle|slider)[-\w]*(?:::?before|::?after|\s+\.[-\w]*(?:knob|thumb|dot|circle|handle))|\.[-\w]*(?:switch|toggle)[-\w]*(?:knob|thumb|handle)(?![-\w])/i;
   const ICON_SEL_RE = /(?:::?before|::?after|(?:^|[\s>+~])i(?:\.[a-z0-9_-]+)?|\.(?:i|ico|icon)[-_][a-z0-9_-]+|\.[a-z0-9_-]*[-_](?:ico|icon|sprite)|\[class\*=["']?(?:ico|sprite)[^"']*["']?\])\s*$/i;
@@ -1007,11 +1011,32 @@
   const BARE_RGB_COMMA_RE = /^(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})$/;
   const BARE_RGB_SPACE_RE = /^(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})$/;
 
+  function isSingleDarkBranch(branch) {
+    const clean = branch.replace(/:not\([^()]*\)/gi, "");
+    const dm = DARK_SEL_RE.exec(clean);
+    if (!dm) return false;
+    // Forced-light subtrees nested inside dark mode (e.g. `.theme-dark .theme-light__forced`, `.dark [data-theme="light"]`) are light!
+    return !LIGHT_OVERRIDE_RE.test(clean.slice(dm.index + dm[0].length));
+  }
+
   function isDarkScopedSelector(sel) {
     if (!sel || !DARK_SEL_RE.test(sel)) return false;
-    // Do NOT skip `html:not(.dark) .card`!
-    const withoutNot = sel.replace(/:not\([^()]*\)/gi, "");
-    return DARK_SEL_RE.test(withoutNot);
+    const parts = splitTopCommas(sel);
+    for (let i = 0; i < parts.length; i++) {
+      if (!isSingleDarkBranch(parts[i])) return false;
+    }
+    return true;
+  }
+
+  function isRootVarSelector(sel) {
+    if (!sel || !ROOT_SEL_RE.test(sel)) return false;
+    const parts = splitTopCommas(sel);
+    for (let i = 0; i < parts.length; i++) {
+      const clean = parts[i].replace(/:not\([^()]*\)/gi, "");
+      if (HIGH_CONTRAST_RE.test(clean)) continue;
+      if (ROOT_BRANCH_RE.test(clean)) return true;
+    }
+    return false;
   }
 
   function recordVarRole(roleMap, varName, role) {
@@ -1025,6 +1050,49 @@
       } else {
         roleMap[varName] = "conflict";
       }
+    }
+  }
+
+  function extractAliasVarDeps(val) {
+    if (!val || val.charCodeAt(0) !== 118 || !val.startsWith("var(") || val.charCodeAt(val.length - 1) !== 41) return null;
+    let d = 0, comma = -1;
+    for (let i = 0; i < val.length; i++) {
+      const ch = val.charCodeAt(i);
+      if (ch === 40) d++;
+      else if (ch === 41) {
+        d--;
+        if (d === 0 && i !== val.length - 1) return null;
+      } else if (ch === 44 && d === 1 && comma === -1) comma = i;
+    }
+    if (d !== 0) return null;
+    const name = val.slice(4, comma !== -1 ? comma : val.length - 1).trim();
+    if (!name.startsWith("--")) return null;
+    const deps = [name];
+    if (comma !== -1) {
+      const fb = val.slice(comma + 1, val.length - 1).trim();
+      const sub = extractAliasVarDeps(fb);
+      if (sub) for (let k = 0; k < sub.length; k++) deps.push(sub[k]);
+    }
+    return deps;
+  }
+
+  function propagateVarRoles(roleMap, edges) {
+    if (!edges || !edges.length) return;
+    for (let pass = 0; pass < 6; pass++) {
+      let changed = false;
+      for (let i = 0; i < edges.length; i++) {
+        const from = edges[i][0], to = edges[i][1];
+        const r = roleMap[from];
+        if (!r) continue;
+        const prev = roleMap[to];
+        if (r === "conflict") {
+          if (prev !== "conflict") { roleMap[to] = "conflict"; changed = true; }
+        } else {
+          recordVarRole(roleMap, to, r);
+          if (roleMap[to] !== prev) changed = true;
+        }
+      }
+      if (!changed) break;
     }
   }
 
@@ -1178,23 +1246,48 @@
 
   // ---------- Rewrite a Single Rule's Color Declarations ----------
 
-  const SINGLE_VAR_RE = /^var\(\s*(--[a-zA-Z0-9_-]+)\s*\)$/;
-
-  function canKeepLiveVarRef(raw, expectedRole, varMap, rootVarSet, varRoles, tokens) {
-    if (!rootVarSet || !raw || raw.charCodeAt(0) !== 118) return false; // fast check 'v'
-    const m = SINGLE_VAR_RE.exec(raw);
-    if (!m) return false;
-    const name = m[1];
-    if (!rootVarSet[name]) return false;
+  function keepLiveVarExpr(raw, expectedRole, varMap, definedVarSet, varRoles, tokens, depth = 0) {
+    if (depth > 4 || !definedVarSet || !raw || raw.charCodeAt(0) !== 118 || !raw.startsWith("var(") || raw.charCodeAt(raw.length - 1) !== 41) {
+      return null;
+    }
+    let d = 0, comma = -1;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw.charCodeAt(i);
+      if (ch === 40) d++;
+      else if (ch === 41) {
+        d--;
+        if (d === 0 && i !== raw.length - 1) return null;
+      } else if (ch === 44 && d === 1 && comma === -1) comma = i;
+    }
+    if (d !== 0) return null;
+    const name = raw.slice(4, comma !== -1 ? comma : raw.length - 1).trim();
+    if (!name.startsWith("--") || !definedVarSet[name]) return null;
     const role = varRoles[name];
-    if (!role || role === "conflict") return false;
+    if (!role || role === "conflict") return null;
     const compatible = role === expectedRole || ((role === "bg" || role === "bg-canvas") && (expectedRole === "bg" || expectedRole === "bg-canvas"));
-    if (!compatible) return false;
+    if (!compatible) return null;
     const baseVal = varMap[name];
-    return Boolean(baseVal && transformVarDefValue(resolveVars(baseVal, varMap, null), role, tokens));
+    const resolvedBase = baseVal ? resolveVars(baseVal, varMap, null).trim() : "";
+    if (!resolvedBase || /url\(/i.test(resolvedBase)) return null;
+    const isColorDef = isTransparentKw(resolvedBase)
+      || /^currentcolor$/i.test(resolvedBase)
+      || Boolean(parseColor(resolvedBase))
+      || ((role === "bg" || role === "bg-canvas") && /gradient\(/i.test(resolvedBase));
+    if (!isColorDef) return null;
+    if (comma === -1) return raw;
+
+    const fb = raw.slice(comma + 1, raw.length - 1).trim();
+    if (!fb || /^(?:transparent|none|currentcolor|inherit|initial|unset)$/i.test(fb)) return raw;
+    const fbLive = keepLiveVarExpr(fb, expectedRole, varMap, definedVarSet, varRoles, tokens, depth + 1);
+    if (fbLive) return `var(${name},${fbLive})`;
+    const resFb = resolveVars(fb, varMap, null);
+    const tFb = transformColor(resFb, expectedRole, tokens, false);
+    if (tFb) return `var(${name},${tFb})`;
+    if (parseColor(resFb)) return raw;
+    return null;
   }
 
-  function rewriteDecls(decls, selector, hasMask, isSwitchKnob, varMap, varRoles, tokens, baseHref, svgUrlsOut, rootVarSet) {
+  function rewriteDecls(decls, selector, hasMask, isSwitchKnob, varMap, varRoles, tokens, baseHref, svgUrlsOut, definedVarSet) {
     const isRoot = ROOT_SEL_RE.test(selector);
     const isHtmlOrRoot = /^\s*(?::root|html)\s*$/i.test(selector);
     const bgRole = hasMask ? "fg" : (CANVAS_SEL_RE.test(selector) ? "bg-canvas" : "bg");
@@ -1225,15 +1318,22 @@
       if (!raw) continue;
       const imp = d.imp ? "!important" : "";
 
-      // Custom property definition (`--foo: #fff`)
+      // Custom property definition (`--foo: #fff` or scoped alias `--_bu-bg: var(--_bu-bg-selected)`)
       if (prop.charCodeAt(0) === 45 && prop.charCodeAt(1) === 45) {
         if (prop.startsWith("--vsp-")) continue;
         const inferred = varRoles[prop];
         if (inferred === "conflict") continue; // Shared across bg & fg -> leave raw, rewrite at use sites!
         const role = inferred || classifySemanticVarName(prop);
         if (!role) continue;
+        const liveAlias = keepLiveVarExpr(raw, role, varMap, definedVarSet, varRoles, tokens);
+        if (liveAlias) {
+          out.push(`${prop}:${liveAlias}${imp}`);
+          continue;
+        }
         const res = resolveVars(raw, varMap, localVars);
-        const next = transformVarDefValue(res, role, tokens);
+        const next = ((role === "bg" || role === "bg-canvas") && /gradient\(/i.test(res))
+          ? transformGradient(res, role, varMap, localVars, tokens, baseHref)
+          : transformVarDefValue(res, role, tokens);
         if (next) out.push(`${prop}:${next}${imp}`);
         continue;
       }
@@ -1243,8 +1343,9 @@
           out.push(`background-color:${tokens.fgHex}${imp}`);
           continue;
         }
-        if (!hasMask && canKeepLiveVarRef(raw, bgRole, varMap, rootVarSet, varRoles, tokens)) {
-          out.push(`background-color:${raw}${imp}`);
+        const liveBg = !hasMask ? keepLiveVarExpr(raw, bgRole, varMap, definedVarSet, varRoles, tokens) : null;
+        if (liveBg) {
+          out.push(`background-color:${liveBg}${imp}`);
           continue;
         }
         const res = resolveVars(raw, varMap, localVars);
@@ -1264,6 +1365,11 @@
       } else if (prop === "background") {
         if (isSwitchKnob) {
           out.push(`background-color:${tokens.fgHex}${imp}`);
+          continue;
+        }
+        const liveBg = !hasMask ? keepLiveVarExpr(raw, bgRole, varMap, definedVarSet, varRoles, tokens) : null;
+        if (liveBg) {
+          out.push(`background:${liveBg}${imp}`);
           continue;
         }
         const res = resolveVars(raw, varMap, localVars).trim();
@@ -1296,18 +1402,47 @@
           }
         }
       } else if (prop === "color" || prop === "text-decoration-color" || prop === "caret-color" || prop === "-webkit-text-fill-color") {
-        if (canKeepLiveVarRef(raw, "fg", varMap, rootVarSet, varRoles, tokens)) {
-          out.push(`${prop}:${raw}${imp}`);
+        const liveFg = keepLiveVarExpr(raw, "fg", varMap, definedVarSet, varRoles, tokens);
+        if (liveFg) {
+          out.push(`${prop}:${liveFg}${imp}`);
           continue;
         }
         const res = resolveVars(raw, varMap, localVars);
         const next = transformColor(res, "fg", tokens, prop === "color");
         if (next) out.push(`${prop}:${next}${imp}`);
       } else if (BORDER_LONGHANDS.has(prop)) {
+        const liveBd = keepLiveVarExpr(raw, "border", varMap, definedVarSet, varRoles, tokens);
+        if (liveBd) {
+          out.push(`${prop}:${liveBd}${imp}`);
+          continue;
+        }
         const res = resolveVars(raw, varMap, localVars);
-        const next = transformColor(res, "border", tokens, prop !== "outline-color" && !isRoot);
-        if (next) out.push(`${prop}:${next}${imp}`);
+        const allowKeep = prop !== "outline-color" && !isRoot;
+        const next = transformColor(res, "border", tokens, allowKeep);
+        if (next) {
+          out.push(`${prop}:${next}${imp}`);
+        } else if (prop === "border-color" || prop === "border-inline-color" || prop === "border-block-color") {
+          const toks = splitTopSpaces(res);
+          if (toks.length >= 2 && toks.length <= 4) {
+            let anyCh = false;
+            const mapped = new Array(toks.length);
+            for (let ti = 0; ti < toks.length; ti++) {
+              const mt = transformColor(toks[ti], "border", tokens, false);
+              if (mt) { mapped[ti] = mt; anyCh = true; }
+              else mapped[ti] = toks[ti];
+            }
+            if (anyCh) out.push(`${prop}:${mapped.join(" ")}${imp}`);
+          }
+        }
       } else if (BORDER_SHORTHAND_MAP[prop]) {
+        if (raw.includes("var(")) {
+          const rawTok = extractShorthandColor(raw);
+          const liveBd = rawTok ? keepLiveVarExpr(rawTok, "border", varMap, definedVarSet, varRoles, tokens) : null;
+          if (liveBd) {
+            out.push(`${BORDER_SHORTHAND_MAP[prop]}:${liveBd}${imp}`);
+            continue;
+          }
+        }
         const res = resolveVars(raw, varMap, localVars);
         const colTok = extractShorthandColor(res);
         if (colTok) {
@@ -1319,6 +1454,11 @@
         if (next) out.push(`${prop}:${next}${imp}`);
       } else if (prop === "fill" || prop === "stroke" || prop === "stop-color") {
         if (!raw.startsWith("url(")) {
+          const liveFg = keepLiveVarExpr(raw, "fg", varMap, definedVarSet, varRoles, tokens);
+          if (liveFg) {
+            out.push(`${prop}:${liveFg}${imp}`);
+            continue;
+          }
           const res = resolveVars(raw, varMap, localVars);
           const next = transformColor(res, "fg", tokens, false);
           if (next) out.push(`${prop}:${next}${imp}`);
@@ -1412,6 +1552,8 @@
     const rootVars = Object.create(null);
     const scopedVars = Object.create(null);
     const varRoles = Object.create(null);
+    const varEdges = [];
+    const edgeSet = new Set();
     const usedVars = new Set();
     const imports = [];
 
@@ -1650,22 +1792,39 @@
       if (decls && decls.length > 0) {
         sel = hdrEnd > hdrStart ? stripComments(src.slice(hdrStart, hdrEnd)) : "";
         if (sel && !isDarkScopedSelector(sel)) {
-          const isRoot = ROOT_SEL_RE.test(sel);
+          const isRoot = isRootVarSelector(sel);
           const bgRole = hasMask ? "fg" : (CANVAS_SEL_RE.test(sel) ? "bg-canvas" : "bg");
           for (let k = 0; k < decls.length; k++) {
             const d = decls[k];
             const p = d.p;
             if (p.charCodeAt(0) === 45 && p.charCodeAt(1) === 45) {
-              const target = isRoot ? rootVars : scopedVars;
-              if (isRoot || target[p] === undefined) target[p] = d.v;
+              if (!CSS_RESET_KW_RE.test(d.v)) {
+                const target = isRoot ? rootVars : scopedVars;
+                if (isRoot || target[p] === undefined) target[p] = d.v;
+              }
               usedVars.add(p);
               scanVarRefs(d.v, null);
+              if (d.v.includes("url(")) {
+                varRoles[p] = "conflict";
+              } else {
+                const deps = extractAliasVarDeps(d.v);
+                if (deps) {
+                  for (let di = 0; di < deps.length; di++) {
+                    const ek = p + "\x1f" + deps[di];
+                    if (!edgeSet.has(ek)) { edgeSet.add(ek); varEdges.push([p, deps[di]]); }
+                  }
+                }
+              }
             } else if (p === "background" || p === "background-color" || p === "background-image") {
               scanVarRefs(d.v, bgRole);
             } else if (p === "color" || p === "fill" || p === "stroke" || p === "stop-color" || p === "caret-color" || p === "text-decoration-color" || p === "-webkit-text-fill-color") {
               scanVarRefs(d.v, "fg");
-            } else if (BORDER_LONGHANDS.has(p) || BORDER_SHORTHAND_MAP[p]) {
+            } else if (BORDER_LONGHANDS.has(p)) {
               scanVarRefs(d.v, "border");
+            } else if (BORDER_SHORTHAND_MAP[p]) {
+              scanVarRefs(d.v, null);
+              const bt = extractShorthandColor(d.v);
+              if (bt) scanVarRefs(bt, "border");
             }
           }
           if (hasBgUrl) {
@@ -1689,31 +1848,32 @@
       rootVars,
       scopedVars,
       varRoles,
+      varEdges,
       usedVars: Array.from(usedVars),
       imports
     };
   }
 
-  function emitCompactCss(nodes, varMap, varRoles, tokens, osPrefersDark, baseHref, svgUrlsOut, rootVarSet) {
+  function emitCompactCss(nodes, varMap, varRoles, tokens, osPrefersDark, baseHref, svgUrlsOut, definedVarSet) {
     const out = [];
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
       if (n.t === 1) {
         const rewritten = n.decls && n.decls.length
-          ? rewriteDecls(n.decls, n.sel, n.hasMask, n.isKnob, varMap, varRoles, tokens, baseHref, svgUrlsOut, rootVarSet)
+          ? rewriteDecls(n.decls, n.sel, n.hasMask, n.isKnob, varMap, varRoles, tokens, baseHref, svgUrlsOut, definedVarSet)
           : [];
         const nested = n.nodes && n.nodes.length
-          ? emitCompactCss(n.nodes, varMap, varRoles, tokens, osPrefersDark, baseHref, svgUrlsOut, rootVarSet)
+          ? emitCompactCss(n.nodes, varMap, varRoles, tokens, osPrefersDark, baseHref, svgUrlsOut, definedVarSet)
           : "";
         if (rewritten.length || nested) {
           out.push(`${n.sel}{${rewritten.length ? rewritten.join(";") + ";" : ""}${nested}}`);
         }
       } else if (n.t === 2) {
         const innerDecls = n.sub.decls && n.sub.decls.length
-          ? rewriteDecls(n.sub.decls, "", n.sub.hasMask, false, varMap, varRoles, tokens, baseHref, svgUrlsOut, rootVarSet)
+          ? rewriteDecls(n.sub.decls, "", n.sub.hasMask, false, varMap, varRoles, tokens, baseHref, svgUrlsOut, definedVarSet)
           : [];
         const innerNodes = n.sub.nodes && n.sub.nodes.length
-          ? emitCompactCss(n.sub.nodes, varMap, varRoles, tokens, osPrefersDark, baseHref, svgUrlsOut, rootVarSet)
+          ? emitCompactCss(n.sub.nodes, varMap, varRoles, tokens, osPrefersDark, baseHref, svgUrlsOut, definedVarSet)
           : "";
         if (innerDecls.length || innerNodes) {
           out.push(`${n.head}{${innerDecls.length ? innerDecls.join(";") + ";" : ""}${innerNodes}}`);
@@ -1730,27 +1890,35 @@
     const parsed = parseCompactCss(rawCss, baseHref);
 
     const varMap = Object.create(null);
-    const rootVarSet = Object.create(null);
+    const definedVarSet = Object.create(null);
     if (extVars) {
-      for (const k in extVars) { varMap[k] = extVars[k]; rootVarSet[k] = 1; }
+      for (const k in extVars) { varMap[k] = extVars[k]; definedVarSet[k] = 1; }
     }
-    for (const k in parsed.scopedVars) if (varMap[k] === undefined) varMap[k] = parsed.scopedVars[k];
-    for (const k in parsed.rootVars) { varMap[k] = parsed.rootVars[k]; rootVarSet[k] = 1; }
+    for (const k in parsed.scopedVars) {
+      if (varMap[k] === undefined) varMap[k] = parsed.scopedVars[k];
+      definedVarSet[k] = 1;
+    }
+    for (const k in parsed.rootVars) {
+      varMap[k] = parsed.rootVars[k];
+      definedVarSet[k] = 1;
+    }
 
     const varRoles = Object.create(null);
     if (extRoles) {
       for (const k in extRoles) recordVarRole(varRoles, k, extRoles[k]);
     }
     for (const k in parsed.varRoles) recordVarRole(varRoles, k, parsed.varRoles[k]);
+    propagateVarRoles(varRoles, parsed.varEdges);
 
     const svgUrls = [];
-    const css = emitCompactCss(parsed.nodes, varMap, varRoles, tokens, osPrefersDark, baseHref, svgUrls, rootVarSet);
+    const css = emitCompactCss(parsed.nodes, varMap, varRoles, tokens, osPrefersDark, baseHref, svgUrls, definedVarSet);
 
     return {
       css,
       rootVars: parsed.rootVars,
       scopedVars: parsed.scopedVars,
       varRoles: parsed.varRoles,
+      varEdges: parsed.varEdges,
       usedVars: parsed.usedVars,
       imports: parsed.imports,
       svgUrls
@@ -1812,7 +1980,11 @@
     resolveUrl,
     resolveCssUrls,
     isDarkScopedSelector,
+    isRootVarSelector,
+    CSS_RESET_KW_RE,
     recordVarRole,
+    extractAliasVarDeps,
+    propagateVarRoles,
     classifySemanticVarName,
     mapSvgColor,
     rewriteSvgXml,

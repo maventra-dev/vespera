@@ -27,7 +27,7 @@ Rewritten completely from scratch for speed, perceptual color consistency, and t
 * **Perceptual Oklab / OKLCH Color Math (`engine.js`):** Replaces broken HSL curves with exact OKLCH lightness & chroma (zero `<canvas>` probe readbacks). Eliminates brown/teal off-white tinting, blue-shifted Tailwind `slate` text, muddy mid-tones, and milky white gradient fades. Supports `#hex`, `rgb`, `hsl`, `hwb`, `oklch`, `oklab`, `lab`, `lch`, `color(srgb|display-p3)`, `color-mix()`, `var()` alpha expressions, and all 148 CSS named colors.
 * **Modular `adoptedStyleSheets` (Zero DOM Pollution):** Injects per-sheet compact `CSSStyleSheet` instances via `document.adoptedStyleSheets` — zero `<style>` elements added to `<html>`, zero React/Next.js/Nuxt hydration warnings, and incremental updates when new sheets load.
 * **Usage-Graph CSS Variable Engine:** Automatically infers whether any `--custom-property` (even obfuscated names like `--x99` or bare RGB/HSL triplets) acts as `bg`, `fg`, `border`, or `conflict`, preserving scoped brand themes and buttons (`#ff6000`, `#5d3ebc`).
-* **Zero-Thrash Read → Write Viewport Safety Net:** Strict two-phase `3.8 ms`-budgeted subtree-pruned audit replaces full-DOM `IntersectionObserver` tracking. **0 forced synchronous style recalculations** and **0.00 ms CPU during active scrolling**.
+* **Zero-Thrash Read → Write Viewport Safety Net:** Strict two-phase `7.5 ms`-budgeted subtree-pruned audit replaces full-DOM `IntersectionObserver` tracking. **0 forced synchronous style recalculations** and **0.00 ms CPU during active scrolling**.
 * **Off-Thread Transparent-Cutout Logo & Icon Rescue:** Uses `createImageBitmap` + `OffscreenCanvas` in the Service Worker to selectively lighten only dark neutral pixels inside transparent PNG/WebP wordmarks and icons while keeping brand colors, App Store badges, and product photos 100% untouched.
 
 ---
@@ -35,7 +35,7 @@ Rewritten completely from scratch for speed, perceptual color consistency, and t
 ## Installation
 
 ### Option A — From GitHub Releases
-1. Download **`vespera-v4.1.0-chrome-mv3.zip`** from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it.
+1. Download **`vespera-v4.2.0-chrome-mv3.zip`** from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it.
 2. Open `chrome://extensions` (`brave://extensions` / `edge://extensions`).
 3. Enable **Developer mode** and click **Load unpacked**.
 
@@ -74,7 +74,7 @@ vespera/
 ### Öne Çıkanlar
 * **Arka Planda (Off-Thread) Derleme:** Harici CSS dosyaları, SVG ikonlar ve şeffaf PNG/WebP logolar sekme ana iş parçacığını kilitlemeden Service Worker içinde derlenir ve **tüm sekmeler arasında paylaşılan 6 MB LRU önbellekte** saklanır.
 * **Gerçek OKLCH Renk Matematiği:** Tüm sitelerde tek tip, göz yormayan mat antrasit zeminler (`#1a1d22`), ayrışan kart katmanları (`#272b32`) ve halelenme yapmayan yumuşak metinler (`#cbd0d8`) üretir; marka renklerini ve ürün fotoğraflarını bozmaz.
-* **Sıfır Kaydırma Kasması:** `15.000` düğümlü `IntersectionObserver` yerine alt-ağaç budamalı, iki fazlı (`Oku → Yaz`) ve kare başına en fazla `3.8 ms` bütçeli denetim kullanır; aktif kaydırmada **0 ms** işlemci harcar.
+* **Sıfır Kaydırma Kasması:** `15.000` düğümlü `IntersectionObserver` yerine alt-ağaç budamalı, iki fazlı (`Oku → Yaz`) ve kare başına en fazla `7.5 ms` bütçeli denetim kullanır; aktif kaydırmada **0 ms** işlemci harcar.
 * **DOM Kirliliği Yok (`adoptedStyleSheets`):** Sayfaya `<style>` etiketi eklemediği için React/Next.js/Nuxt hydration çakışması yapmaz ve yalnızca değişen stil dosyasını günceller.
 * **Hızlı Kısayol:** **`Alt + Shift + D`** ile istediğiniz sitede anında açıp kapatabilirsiniz.
 

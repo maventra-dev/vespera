@@ -149,6 +149,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let varSheet = null;
   let iconSheet = null;
   let guardSheet = null;
+  let noTransSheet = null;
   let fallbackStyleEls = null;
 
   const localSheetState = new WeakMap(); // CSSStyleSheet -> { parsed, srcSig, ruleLen, outSheet, outSig, svgUrls }
@@ -158,7 +159,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   const svgPending = new Set();
 
   let globalVars = Object.create(null);
-  let globalRootSet = Object.create(null);
+  let globalDefinedSet = Object.create(null);
   let globalRoles = Object.create(null);
   let colorUsedVars = new Set();
   let lastSheetCount = 0;
@@ -205,6 +206,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function makeSheet(cssText = "") {
     const s = new CSSStyleSheet();
     s.__vsp = true;
+    s.__vspText = cssText;
     if (cssText) s.replaceSync(cssText);
     return s;
   }
@@ -267,11 +269,14 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // ---------- Fast CSSOM Extractor (for same-origin <link> & runtime CSS-in-JS sheets) ----------
 
   const BORDER_SH_KEYS = Object.keys(E.BORDER_SHORTHAND_MAP);
+  const BORDER_COLOR_SH_KEYS = ["border-color", "border-inline-color", "border-block-color"];
 
   function extractFromCssRules(ruleList, baseHref) {
     const rootVars = Object.create(null);
     const scopedVars = Object.create(null);
     const varRoles = Object.create(null);
+    const varEdges = [];
+    const edgeSet = new Set();
     const usedVars = new Set();
     const imports = [];
 
@@ -298,23 +303,34 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           const m1 = st.getPropertyValue("-webkit-mask-image") || st.getPropertyValue("mask-image");
           const m2 = st.getPropertyValue("-webkit-mask") || st.getPropertyValue("mask");
           const hasMask = Boolean((m1 && m1.trim() !== "none") || (m2 && m2.trim() !== "none"));
-          const isRootSel = /(?:^|,\s*)(?::root|html|body|:host|\*|#app|#__next|#__nuxt|#root)(?=$|[\s>+~,:.[])/i.test(sel);
+          const isRootSel = E.isRootVarSelector(sel);
           const isCanvas = /^\s*(?::root|html|body)(?:\.[a-z0-9_-]+|\[[^\]]+\])*\s*$/i.test(sel);
           const bgRole = hasMask ? "fg" : (isCanvas ? "bg-canvas" : "bg");
 
-          let seenBg = false;
-          let seenBd = false;
-          let seenOut = false;
+          let hasPendingBg = false;
+          let hasPendingBd = false;
+          let hasPendingOut = false;
           for (let j = 0; j < st.length; j++) {
             const p = st[j];
             if (p.charCodeAt(0) === 45 && p.charCodeAt(1) === 45) {
               if (p.startsWith("--vsp-")) continue;
               const v = st.getPropertyValue(p).trim();
-              if (!v) continue;
+              if (!v || E.CSS_RESET_KW_RE.test(v)) continue;
               if (isRootSel) rootVars[p] = v;
               else if (scopedVars[p] === undefined) scopedVars[p] = v;
               usedVars.add(p);
               scanRefs(v, null);
+              if (v.includes("url(")) {
+                varRoles[p] = "conflict";
+              } else {
+                const deps = E.extractAliasVarDeps(v);
+                if (deps) {
+                  for (let di = 0; di < deps.length; di++) {
+                    const ek = p + "\x1f" + deps[di];
+                    if (!edgeSet.has(ek)) { edgeSet.add(ek); varEdges.push([p, deps[di]]); }
+                  }
+                }
+              }
               decls.push({ p, v, imp: Boolean(st.getPropertyPriority(p)) });
               continue;
             }
@@ -325,32 +341,46 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
             }
             if (!E.COLOR_PROPS.has(p)) continue;
             const v = st.getPropertyValue(p).trim();
-            if (!v) continue;
-            if (p === "background-color") seenBg = true;
-            else if (p === "outline-color") seenOut = true;
-            else if (E.BORDER_LONGHANDS.has(p)) seenBd = true;
+            if (!v) {
+              if (p === "background-color" || p === "background-image") hasPendingBg = true;
+              else if (p === "outline-color") hasPendingOut = true;
+              else if (E.BORDER_LONGHANDS.has(p)) hasPendingBd = true;
+              continue;
+            }
             decls.push({ p, v, imp: Boolean(st.getPropertyPriority(p)) });
             if (p === "background-color" || p === "background-image" || p === "background") scanRefs(v, bgRole);
             else if (p === "color" || p === "fill" || p === "stroke" || p === "stop-color" || p === "caret-color" || p === "text-decoration-color" || p === "-webkit-text-fill-color") scanRefs(v, "fg");
             else if (E.BORDER_LONGHANDS.has(p)) scanRefs(v, "border");
           }
 
-          // Chromium CSSOM pending-substitution shorthand recovery (`background: var(--x)`, `border: 1px solid var(--y)`)
-          if (!seenBg) {
+          // Chromium CSSOM pending-substitution shorthand recovery (`background: var(--x)`, `border-color: var(--y)`, `border: 1px solid var(--z)`)
+          if (hasPendingBg) {
             const bsh = st.getPropertyValue("background").trim();
             if (bsh) {
               decls.push({ p: "background", v: bsh, imp: Boolean(st.getPropertyPriority("background")) });
               scanRefs(bsh, bgRole);
             }
           }
-          if (!seenBd) {
+          if (hasPendingBd || hasPendingOut) {
+            if (hasPendingBd) {
+              for (let k = 0; k < BORDER_COLOR_SH_KEYS.length; k++) {
+                const ck = BORDER_COLOR_SH_KEYS[k];
+                const cv = st.getPropertyValue(ck).trim();
+                if (cv) {
+                  decls.push({ p: ck, v: cv, imp: Boolean(st.getPropertyPriority(ck)) });
+                  scanRefs(cv, "border");
+                }
+              }
+            }
             for (let k = 0; k < BORDER_SH_KEYS.length; k++) {
               const sk = BORDER_SH_KEYS[k];
-              if (sk === "outline" && seenOut) continue;
+              if (sk === "outline" ? !hasPendingOut : !hasPendingBd) continue;
               const sv = st.getPropertyValue(sk).trim();
               if (sv) {
                 decls.push({ p: sk, v: sv, imp: Boolean(st.getPropertyPriority(sk)) });
-                scanRefs(sv, "border");
+                scanRefs(sv, null);
+                const bt = E.extractShorthandColor(sv);
+                if (bt) scanRefs(bt, "border");
               }
             }
           }
@@ -414,7 +444,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       return nodes;
     };
 
-    return { nodes: walk(ruleList), rootVars, scopedVars, varRoles, usedVars: Array.from(usedVars), imports };
+    return { nodes: walk(ruleList), rootVars, scopedVars, varRoles, varEdges, usedVars: Array.from(usedVars), imports };
   }
 
   function getOrParseLocalSheet(sheet) {
@@ -466,7 +496,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     let rec = remoteSheets.get(url);
     if (!rec) {
       rec = {
-        rootVars: {}, scopedVars: {}, varRoles: {}, usedVars: [], imports: [], svgUrls: [],
+        rootVars: {}, scopedVars: {}, varRoles: {}, varEdges: [], usedVars: [], imports: [], svgUrls: [],
         outSheet: SUPPORTS_ADOPTED ? makeSheet("") : { __vsp: true, __vspText: "" },
         css: "", varHash: "", paletteKey: "", inflightHash: ""
       };
@@ -496,6 +526,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         rec.rootVars = res.rootVars || {};
         rec.scopedVars = res.scopedVars || {};
         rec.varRoles = res.varRoles || {};
+        rec.varEdges = res.varEdges || [];
         rec.usedVars = res.usedVars || [];
         rec.imports = res.imports || [];
         rec.svgUrls = res.svgUrls || [];
@@ -624,18 +655,31 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     // Merge global Usage-Graph custom properties across all loaded sheets
     const mergedVars = Object.create(null);
     const sheetRootSet = Object.create(null);
+    const sheetDefinedSet = Object.create(null);
     const mergedRoles = Object.create(null);
+    const allEdges = [];
     const usedSet = new Set();
 
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       const src = it.kind === "local" ? it.entry.parsed : it.rec;
       if (!src) continue;
-      for (const k in src.scopedVars) if (mergedVars[k] === undefined) mergedVars[k] = src.scopedVars[k];
-      for (const k in src.rootVars) { mergedVars[k] = src.rootVars[k]; sheetRootSet[k] = 1; }
+      for (const k in src.scopedVars) {
+        if (mergedVars[k] === undefined) mergedVars[k] = src.scopedVars[k];
+        sheetDefinedSet[k] = 1;
+      }
+      for (const k in src.rootVars) {
+        mergedVars[k] = src.rootVars[k];
+        sheetRootSet[k] = 1;
+        sheetDefinedSet[k] = 1;
+      }
       for (const k in src.varRoles) E.recordVarRole(mergedRoles, k, src.varRoles[k]);
+      if (src.varEdges && src.varEdges.length) {
+        for (let ei = 0; ei < src.varEdges.length; ei++) allEdges.push(src.varEdges[ei]);
+      }
       for (let u = 0; u < src.usedVars.length; u++) usedSet.add(src.usedVars[u]);
     }
+    E.propagateVarRoles(mergedRoles, allEdges);
 
     // Inline :root / body custom properties
     const inlineRootVars = Object.create(null);
@@ -652,6 +696,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           if (next) {
             inlineVarDecls.push(`${k}:${next}!important`);
             sheetRootSet[k] = 1;
+            sheetDefinedSet[k] = 1;
           }
         }
       }
@@ -659,7 +704,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     setSheetText(varSheet, inlineVarDecls.length ? `:root,body{${inlineVarDecls.join(";")};}` : "");
 
     globalVars = mergedVars;
-    globalRootSet = sheetRootSet;
+    globalDefinedSet = sheetDefinedSet;
     globalRoles = mergedRoles;
     colorUsedVars = usedSet;
 
@@ -675,7 +720,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         const sig = computeUsedVarHash(parsed.usedVars, mergedVars, mergedRoles, baseKey);
         if (it.entry.outSig !== sig) {
           const svgUrls = [];
-          const diff = E.emitCompactCss(parsed.nodes, mergedVars, mergedRoles, tokens, osPrefersDark, it.sheet.href || location.href, svgUrls, sheetRootSet);
+          const diff = E.emitCompactCss(parsed.nodes, mergedVars, mergedRoles, tokens, osPrefersDark, it.sheet.href || location.href, svgUrls, sheetDefinedSet);
           setSheetText(outSheet, diff);
           it.entry.outSig = sig;
           if (svgUrls.length) registerCssSvgUrls(svgUrls);
@@ -700,7 +745,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           let needsExt = false;
           for (let u = 0; u < rec.usedVars.length; u++) {
             const vn = rec.usedVars[u];
-            if (mergedVars[vn] !== undefined && rec.rootVars[vn] === undefined) {
+            if (mergedVars[vn] !== undefined && ((sheetRootSet[vn] && rec.rootVars[vn] === undefined) || (rec.rootVars[vn] === undefined && rec.scopedVars[vn] === undefined))) {
               extVars[vn] = mergedVars[vn];
               needsExt = true;
             }
@@ -776,8 +821,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   function syncShadowRoot(sr, osPrefersDark) {
     const sVars = Object.assign(Object.create(null), globalVars);
-    const sRootSet = Object.assign(Object.create(null), globalRootSet);
+    const sDefinedSet = Object.assign(Object.create(null), globalDefinedSet);
     const sRoles = Object.assign(Object.create(null), globalRoles);
+    const sEdges = [];
     const parsedList = [];
 
     const readList = (sheets) => {
@@ -788,9 +834,18 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         try {
           if (s.cssRules && s.cssRules.length) {
             const p = getOrParseLocalSheet(s).parsed;
-            for (const k in p.scopedVars) if (sVars[k] === undefined) sVars[k] = p.scopedVars[k];
-            for (const k in p.rootVars) { sVars[k] = p.rootVars[k]; sRootSet[k] = 1; }
+            for (const k in p.scopedVars) {
+              if (sVars[k] === undefined) sVars[k] = p.scopedVars[k];
+              sDefinedSet[k] = 1;
+            }
+            for (const k in p.rootVars) {
+              sVars[k] = p.rootVars[k];
+              sDefinedSet[k] = 1;
+            }
             for (const k in p.varRoles) E.recordVarRole(sRoles, k, p.varRoles[k]);
+            if (p.varEdges && p.varEdges.length) {
+              for (let ei = 0; ei < p.varEdges.length; ei++) sEdges.push(p.varEdges[ei]);
+            }
             parsedList.push({ p, href: s.href || location.href });
           }
         } catch { /* ignore */ }
@@ -798,6 +853,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     };
     readList(sr.styleSheets);
     if (SUPPORTS_ADOPTED) readList(sr.adoptedStyleSheets);
+    E.propagateVarRoles(sRoles, sEdges);
 
     const out = [
       `:host{color-scheme:dark;color:${tokens.fgHex};}`,
@@ -806,7 +862,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       `img[data-v-img="inv"]{filter:invert(.83) hue-rotate(180deg)!important;}`
     ];
     for (let i = 0; i < parsedList.length; i++) {
-      const diff = E.emitCompactCss(parsedList[i].p.nodes, sVars, sRoles, tokens, osPrefersDark, parsedList[i].href, null, sRootSet);
+      const diff = E.emitCompactCss(parsedList[i].p.nodes, sVars, sRoles, tokens, osPrefersDark, parsedList[i].href, null, sDefinedSet);
       if (diff) out.push(diff);
     }
 
@@ -832,12 +888,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   // ---------- Batched Guard Stylesheet (NEVER writes inside a read loop!) ----------
 
-  function internGuard(bg, role, bgImg, fg, bd, pseudo = false, shadow = "", fill = "") {
-    const sig = `${bg || ""}\x1f${role || "bg"}\x1f${bgImg || ""}\x1f${fg || ""}\x1f${bd || ""}\x1f${pseudo ? 1 : 0}\x1f${shadow || ""}\x1f${fill || ""}`;
+  function internGuard(bg, role, bgImg, fg, bd, pseudo = false, shadow = "", fill = "", bdMask = 15) {
+    const bm = bd ? (bdMask || 15) : 0;
+    const sig = `${bg || ""}\x1f${role || "bg"}\x1f${bgImg || ""}\x1f${fg || ""}\x1f${bd || ""}\x1f${bm}\x1f${pseudo ? 1 : 0}\x1f${shadow || ""}\x1f${fill || ""}`;
     let entry = guardMap.get(sig);
     if (!entry) {
       if (guardMap.size >= 900) return "";
-      entry = { id: `v${++guardSeq}`, bg, role: role || "bg", bgImg, fg, bd, pseudo, shadow, fill };
+      entry = { id: `v${++guardSeq}`, bg, role: role || "bg", bgImg, fg, bd, bdMask: bm, pseudo, shadow, fill };
       guardMap.set(sig, entry);
       guardDirty = true;
     }
@@ -858,12 +915,21 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         if (ng) d.push(`background-image:${ng}!important`);
       }
       if (e.fg) {
-        const nf = E.transformColor(e.fg, "fg", tokens, false);
+        const nf = e.fg.charCodeAt(0) === 33 ? e.fg.slice(1) : E.transformColor(e.fg, "fg", tokens, false);
         if (nf) d.push(`color:${nf}!important;-webkit-text-fill-color:${nf}!important`);
       }
       if (e.bd) {
         const nd = E.transformColor(e.bd, "border", tokens, false);
-        if (nd) d.push(`border-color:${nd}!important`);
+        if (nd) {
+          if (!e.bdMask || e.bdMask === 15) {
+            d.push(`border-color:${nd}!important`);
+          } else {
+            if (e.bdMask & 1) d.push(`border-top-color:${nd}!important`);
+            if (e.bdMask & 2) d.push(`border-bottom-color:${nd}!important`);
+            if (e.bdMask & 4) d.push(`border-left-color:${nd}!important`);
+            if (e.bdMask & 8) d.push(`border-right-color:${nd}!important`);
+          }
+        }
       }
       if (e.shadow) {
         const ns = E.transformShadow(e.shadow, globalVars, null, tokens);
@@ -1154,7 +1220,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     const svgWrites = [];
 
     // ===== PHASE 1: READ ONLY (ZERO DOM / CSS WRITES!) =====
-    while (auditQueue.length > 0 && (performance.now() - t0) < 3.8) {
+    let checked = 0;
+    while (auditQueue.length > 0 && (checked < 12 || (performance.now() - t0) < 7.5)) {
       const el = auditQueue.pop();
       if (!el || !el.isConnected || el.nodeType !== 1) continue;
 
@@ -1166,6 +1233,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           const r = el.getBoundingClientRect();
           if (r.bottom >= -200 && r.top <= vh + 200) {
             auditedEls.add(el);
+      checked++;
             enqueueMediaImg(el);
           }
         }
@@ -1177,6 +1245,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           const r = el.getBoundingClientRect();
           if (r.bottom >= -200 && r.top <= vh + 200) {
             auditedEls.add(el);
+      checked++;
             collectInlineSvgWrites(el, r, svgWrites, writes);
           }
         }
@@ -1203,6 +1272,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (rect && rect.width <= 0 && rect.height <= 0) continue;
 
       auditedEls.add(el);
+      checked++;
 
       let cs;
       try { cs = getComputedStyle(el); } catch { continue; }
@@ -1222,7 +1292,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         continue;
       }
 
-      let fbBg = "", fbBgImg = "", fbFg = "", fbBd = "", fbShadow = "";
+      let fbBg = "", fbBgImg = "", fbFg = "", fbBd = "", fbBdMask = 0, fbShadow = "";
       const bgStr = cs.backgroundColor;
       if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent") {
         const bc = E.parseColor(bgStr);
@@ -1246,17 +1316,21 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           [cs.borderLeftWidth, cs.borderLeftStyle, cs.borderLeftColor],
           [cs.borderRightWidth, cs.borderRightStyle, cs.borderRightColor]
         ];
+        let visibleMask = 0;
         for (let si = 0; si < 4; si++) {
           const [bw, bs, bcStr] = sidePairs[si];
           if (bs === "none" || bs === "hidden" || parseFloat(bw) < 0.5) continue;
+          const bit = 1 << si;
+          visibleMask |= bit;
           const bdc = E.parseColor(bcStr);
           if (!bdc || bdc.a < 0.22) continue;
           const [bdL, bda, bdb] = E.rgbToOklab(bdc.r, bdc.g, bdc.b);
           if (Math.hypot(bda, bdb) < 0.045 && bdL > maxBdL) {
-            fbBd = bcStr;
-            break;
+            if (!fbBd) fbBd = bcStr;
+            fbBdMask |= bit;
           }
         }
+        if (fbBdMask && fbBdMask === visibleMask) fbBdMask = 15;
         // Catch Tailwind `ring-1` (`box-shadow: 0px 0px 0px 1px rgb(...)`) & white `inset` fills
         const sh = cs.boxShadow;
         if (sh && sh !== "none" && (sh.includes("0px 0px 0px ") || sh.includes("inset"))) {
@@ -1305,29 +1379,47 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         }
       }
 
-      // 3. Direct text & icon-carrier contrast invariant (eliminates both black-on-black & white-on-white)
+      // 3. Direct text & icon-carrier contrast invariant (handles dark-on-dark, white-on-white, AND light-on-bright-orange/yellow brand bars!)
       const isIconCarrier = tag === "I" || (el.childElementCount === 0 && w <= 42 && h <= 42);
       if (hasDirectText(el) || FORM_TAGS.has(tag) || isIconCarrier) {
         const rawFgCol = (cs.webkitTextFillColor && cs.webkitTextFillColor !== cs.color) ? cs.webkitTextFillColor : cs.color;
         const fc = E.parseColor(rawFgCol);
         if (fc && fc.a >= 0.12) {
           const fL = E.rgbToOklab(fc.r, fc.g, fc.b)[0];
-          if (fL < 0.55) {
-            const onPhoto = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent") && !isIconCarrier;
-            if (!onPhoto) fbFg = rawFgCol;
-          } else if (fL > 0.72 && !fbBg && !isIconCarrier) {
+          // Find nearest effective opaque backdrop (self if already opaque and not being darkened, else walk up to 5 ancestors)
+          let effAnc = null, effBgStr = "", effL = 0.22, effC = 0;
+          if (!fbBg && bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent") {
+            const sc = E.parseColor(bgStr);
+            if (sc && sc.a >= 0.45) {
+              const [sl, sa, sb] = E.rgbToOklab(sc.r, sc.g, sc.b);
+              effAnc = el; effBgStr = bgStr; effL = sl; effC = Math.hypot(sa, sb);
+            }
+          }
+          if (!effAnc) {
             let anc = el.parentElement;
-            for (let hop = 0; hop < 4 && anc && anc.nodeType === 1; hop++, anc = anc.parentElement) {
+            for (let hop = 0; hop < 12 && anc && anc.nodeType === 1; hop++, anc = anc.parentElement) {
               const ab = getComputedStyle(anc).backgroundColor;
               const ac = E.parseColor(ab);
-              if (ac && ac.a >= 0.25) {
-                if (E.rgbToOklab(ac.r, ac.g, ac.b)[0] >= 0.64) {
-                  const ancRole = (anc === document.body || anc.id === "app" || anc.id === "__next" || anc.id === "__nuxt" || anc.id === "root") ? "bg-canvas" : "bg";
-                  const aid = internGuard(ab, ancRole, "", "", "", false);
-                  if (aid) writes.push(anc, "data-v-fb", aid);
-                }
+              if (ac && ac.a >= 0.45) {
+                const [al, aa, ab2] = E.rgbToOklab(ac.r, ac.g, ac.b);
+                effAnc = anc; effBgStr = ab; effL = al; effC = Math.hypot(aa, ab2);
                 break;
               }
+            }
+          }
+          const onBrightBrand = effC >= 0.08 && effL >= 0.59;
+          if (fL < 0.55) {
+            // Keep crisp dark text if sitting on a preserved bright orange/yellow/lime brand bar!
+            const onPhoto = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent") && !isIconCarrier;
+            if (!onPhoto && !onBrightBrand) fbFg = rawFgCol;
+          } else if (fL >= 0.66 && !fbBg && !isIconCarrier) {
+            if (onBrightBrand && (fL - effL) < 0.26) {
+              // Washed-out white/gray text on bright orange/yellow/cyan bar (e.g. Hacker News #ff6600, Bootstrap warning) -> crisp dark ink!
+              fbFg = "!#141517";
+            } else if (effAnc && effAnc !== el && effC < 0.055 && effL >= 0.64) {
+              const ancRole = (effAnc === document.body || effAnc.id === "app" || effAnc.id === "__next" || effAnc.id === "__nuxt" || effAnc.id === "root") ? "bg-canvas" : "bg";
+              const aid = internGuard(effBgStr, ancRole, "", "", "", false);
+              if (aid) writes.push(effAnc, "data-v-fb", aid);
             }
           }
         }
@@ -1335,16 +1427,17 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
       if (fbBg || fbBgImg || fbFg || fbBd || fbShadow) {
         const rRole = (isRootContainer || el.id === "app" || el.id === "__next" || el.id === "__nuxt" || el.id === "root") ? "bg-canvas" : "bg";
-        // Inline `style="background: #fff !important"` beats any stylesheet rule -> patch inline directly & save original for clean toggle-off
-        if (fbBg && el.style && el.style.getPropertyPriority("background-color") === "important") {
+        // Inline `style="... !important"` and `@layer { ... !important }` beat unlayered stylesheet `!important` -> escalate directly & restore cleanly on toggle-off
+        const prevFb = el.getAttribute("data-v-fb");
+        const gid = internGuard(fbBg, rRole, fbBgImg, fbFg, fbBd, false, fbShadow, "", fbBdMask || 15);
+        if (fbBg && ((el.style && el.style.getPropertyPriority("background-color") === "important") || (prevFb && prevFb === gid))) {
           const nb = E.transformColor(fbBg, rRole, tokens, false);
           if (nb) writes.push(el, "__inlBg", nb);
         }
-        if (fbFg && el.style && el.style.getPropertyPriority("color") === "important") {
-          const nf = E.transformColor(fbFg, "fg", tokens, false);
+        if (fbFg && ((el.style && el.style.getPropertyPriority("color") === "important") || (prevFb && prevFb === gid))) {
+          const nf = fbFg.charCodeAt(0) === 33 ? fbFg.slice(1) : E.transformColor(fbFg, "fg", tokens, false);
           if (nf) writes.push(el, "__inlFg", nf);
         }
-        const gid = internGuard(fbBg, rRole, fbBgImg, fbFg, fbBd, false, fbShadow, "");
         if (gid) writes.push(el, "data-v-fb", gid);
       }
     }
@@ -1663,6 +1756,18 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (prevMode) root.removeAttribute("data-vsp");
     removeAdoptedList(document);
 
+    // Freeze CSS transitions/animations so `transition: background-color 0.5s` (e.g. VitePress/Vue/Nuxt) never reads Vespera's own `#1b1c1d` mid-transition!
+    let tempNoTransEl = null;
+    if (SUPPORTS_ADOPTED) {
+      if (!noTransSheet) noTransSheet = makeSheet("*,*::before,*::after{transition:none!important;animation:none!important;}");
+      applyAdoptedList(document, [noTransSheet]);
+    } else {
+      tempNoTransEl = document.createElement("style");
+      tempNoTransEl.setAttribute("data-vsp-fb", "1");
+      tempNoTransEl.textContent = "*,*::before,*::after{transition:none!important;animation:none!important;}";
+      root.appendChild(tempNoTransEl);
+    }
+
     let isDark = false;
     try {
       const meta = document.querySelector('meta[name="color-scheme"]');
@@ -1683,7 +1788,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       const vw = Math.max(window.innerWidth || 0, 1);
       const vh = Math.max(window.innerHeight || 0, 1);
       let mainL = null;
-      for (const sel of ["#__next", "#__nuxt", "#root", "#app", "#react-app", "main", '[role="main"]']) {
+      for (const sel of ["#__next", "#__nuxt", "#root", "#app", "#react-app", "#content", "main", '[role="main"]']) {
         const el = document.querySelector(sel);
         if (!el) continue;
         const r = el.getBoundingClientRect();
@@ -1692,21 +1797,42 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           if (l !== null) { mainL = l; break; }
         }
       }
-      if (mainL === null && vw > 40 && vh > 40 && typeof document.elementFromPoint === "function") {
-        const pts = [[0.5, 0.35], [0.25, 0.6], [0.75, 0.6]];
+
+      // 5-point large-surface majority vote (immune to single dark cookie banners, buttons, or hero cards!)
+      const samples = [];
+      if (mainL !== null) { samples.push(mainL); samples.push(mainL); }
+      if (bodyL !== null) samples.push(bodyL);
+
+      if (mainL === null && vw > 80 && vh > 80 && typeof document.elementFromPoint === "function") {
+        const pts = [[0.10, 0.30], [0.50, 0.35], [0.90, 0.35], [0.25, 0.72], [0.75, 0.72]];
         for (let pi = 0; pi < pts.length; pi++) {
-          const hit = document.elementFromPoint((vw * pts[pi][0]) | 0, (vh * pts[pi][1]) | 0);
-          if (hit && hit !== root && hit !== document.body && !(hit instanceof HTMLImageElement) && !(hit instanceof HTMLVideoElement)) {
-            const l = opaqueLum(hit);
-            if (l !== null) { mainL = l; break; }
+          let cur = document.elementFromPoint((vw * pts[pi][0]) | 0, (vh * pts[pi][1]) | 0);
+          while (cur && cur !== root && cur.nodeType === 1) {
+            const tg = cur.tagName;
+            if (tg === "IMG" || tg === "VIDEO" || tg === "CANVAS" || tg === "SVG" || tg === "BUTTON" || tg === "A") {
+              cur = cur.parentElement; continue;
+            }
+            const cs = getComputedStyle(cur);
+            if (cs.position === "fixed" && cur.getBoundingClientRect().height < vh * 0.7) {
+              cur = null; break; // Ignore floating dark cookie banners / chat widgets!
+            }
+            const c = E.parseColor(cs.backgroundColor);
+            if (c && c.a >= 0.5) {
+              const cr = cur.getBoundingClientRect();
+              if (cur === document.body || (cr.width >= vw * 0.25 && cr.height >= 120)) {
+                samples.push(E.rgbToOklab(c.r, c.g, c.b)[0]);
+                break;
+              }
+            }
+            cur = cur.parentElement;
           }
         }
       }
 
-      if (mainL !== null) {
-        isDark = mainL < 0.44;
-      } else if (bodyL !== null) {
-        isDark = bodyL < 0.44;
+      if (samples.length > 0) {
+        let darkVotes = 0;
+        for (let si = 0; si < samples.length; si++) if (samples[si] < 0.44) darkVotes++;
+        isDark = (darkVotes / samples.length) >= 0.60;
       } else if (metaDarkOnly || hasExplicitDarkMarker(root) || hasExplicitDarkMarker(document.body)) {
         isDark = true;
       }
@@ -1714,6 +1840,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       isDark = false;
     }
 
+    if (tempNoTransEl && tempNoTransEl.parentNode) tempNoTransEl.remove();
     if (prevMode) root.setAttribute("data-vsp", prevMode);
     if (savedAdopted) document.adoptedStyleSheets = savedAdopted;
     else if (fallbackStyleEls && document.documentElement) document.documentElement.appendChild(fallbackStyleEls);
@@ -1778,11 +1905,15 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     for (let i = 0; i < inlPatched.length; i++) {
       const n = inlPatched[i];
       if (n.hasAttribute("data-v-obg")) {
-        n.style.setProperty("background-color", n.getAttribute("data-v-obg"), "important");
+        const ov = n.getAttribute("data-v-obg");
+        if (ov) n.style.setProperty("background-color", ov, "important");
+        else n.style.removeProperty("background-color");
         n.removeAttribute("data-v-obg");
       }
       if (n.hasAttribute("data-v-ofg")) {
-        n.style.setProperty("color", n.getAttribute("data-v-ofg"), "important");
+        const ov = n.getAttribute("data-v-ofg");
+        if (ov) n.style.setProperty("color", ov, "important");
+        else n.style.removeProperty("color");
         n.removeAttribute("data-v-ofg");
       }
     }
@@ -1920,27 +2051,27 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (engineActive) {
       syncStylesheets();
       startObserver();
-      // Catch skeleton -> hydrated React/Vue/Cloudflare class swaps & late CSS-in-JS (two quick bounded ticks, 0 ongoing polling!)
-      setTimeout(() => {
-        if (!currentConfig) return;
-        const lateDark = checkNativeDark();
-        if (lateDark !== detectedNativeDark) {
-          detectedNativeDark = lateDark;
-          applyFromConfig(currentConfig);
-          return;
-        }
-        if (engineActive && document.body) {
-          if (hasCssInJsChanges()) syncStylesheets();
-          enqueueVisibleRoots(document.body, true);
-        }
-      }, 450);
-      setTimeout(() => {
-        if (engineActive && document.body) {
-          if (hasCssInJsChanges()) syncStylesheets();
-          enqueueVisibleRoots(document.body, true);
-        }
-      }, 1300);
     }
+    // Catch skeleton -> hydrated React/Vue/VitePress theme swaps & late CSS-in-JS even if initially skipped (two quick bounded ticks, 0 ongoing polling!)
+    setTimeout(() => {
+      if (!currentConfig) return;
+      const lateDark = checkNativeDark();
+      if (lateDark !== detectedNativeDark) {
+        detectedNativeDark = lateDark;
+        applyFromConfig(currentConfig);
+        return;
+      }
+      if (engineActive && document.body) {
+        if (hasCssInJsChanges()) syncStylesheets();
+        enqueueVisibleRoots(document.body, true);
+      }
+    }, 450);
+    setTimeout(() => {
+      if (engineActive && document.body) {
+        if (hasCssInJsChanges()) syncStylesheets();
+        enqueueVisibleRoots(document.body, true);
+      }
+    }, 1300);
   }
 
   function toggleSite() {
