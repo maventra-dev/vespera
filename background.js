@@ -63,6 +63,34 @@ async function fetchTextAsset(url, isSvg) {
   return await retryRes.text();
 }
 
+async function fetchBinaryAsDataUri(url, maxBytes) {
+  const tryFetch = async (creds, cacheMode) => {
+    const res = await fetch(url, { credentials: creds, cache: cacheMode });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const lenHdr = Number(res.headers.get("content-length") || 0);
+    if (lenHdr > maxBytes) throw new Error("TOO_LARGE");
+    const mimeRaw = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    const buf = await res.arrayBuffer();
+    if (!buf || buf.byteLength === 0 || buf.byteLength > maxBytes) throw new Error("TOO_LARGE");
+    const mime = mimeRaw && mimeRaw.startsWith("image/")
+      ? mimeRaw
+      : (/\.svg(?:$|[?#])/i.test(url) ? "image/svg+xml" : /\.webp(?:$|[?#])/i.test(url) ? "image/webp" : "image/png");
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 8192) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    }
+    return `data:${mime};base64,${btoa(bin)}`;
+  };
+
+  try {
+    return await tryFetch("omit", "force-cache");
+  } catch (err) {
+    if (err && err.message === "TOO_LARGE") throw err;
+  }
+  return await tryFetch("include", "default");
+}
+
 chrome.commands.onCommand.addListener((command) => {
   if (command !== "toggle-site") return;
 
@@ -86,6 +114,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
+  if (msg.type === "FETCH_IMG" && typeof msg.url === "string") {
+    const url = msg.url;
+    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+      sendResponse({ ok: false });
+      return;
+    }
+    const cacheKey = `img|${url}`;
+    if (assetCache.has(cacheKey)) {
+      const hit = assetCache.get(cacheKey);
+      assetCache.delete(cacheKey);
+      assetCache.set(cacheKey, hit);
+      sendResponse({ ok: true, dataUri: hit.text });
+      return;
+    }
+    fetchBinaryAsDataUri(url, 115_000)
+      .then((dataUri) => {
+        putCache(cacheKey, dataUri);
+        sendResponse({ ok: true, dataUri });
+      })
+      .catch(() => {
+        sendResponse({ ok: false });
+      });
+    return true;
+  }
+
   if ((msg.type === "FETCH_CSS" || msg.type === "FETCH_SVG") && typeof msg.url === "string") {
     const url = msg.url;
     if (!url.startsWith("http://") && !url.startsWith("https://")) {
@@ -94,7 +147,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     const isSvg = msg.type === "FETCH_SVG";
-    const maxBytes = isSvg ? 130_000 : MAX_SINGLE_BYTES;
+    const maxBytes = isSvg ? 260_000 : MAX_SINGLE_BYTES;
 
     if (assetCache.has(url)) {
       const hit = assetCache.get(url);

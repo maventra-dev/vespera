@@ -2,7 +2,7 @@
 (() => {
   "use strict";
 
-  const SCHEMA_VERSION = 5;
+  const SCHEMA_VERSION = 6;
   const DEFAULT_LANG = (navigator.language || "").toLowerCase().startsWith("tr") ? "tr" : "en";
 
   const I18N = {

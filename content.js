@@ -1,4 +1,4 @@
-// content.js — Vespera v3.0 Universal Zero-Guesswork Dark Engine
+// content.js — Vespera v3.1 Universal Zero-Guesswork Dark Engine
 (() => {
   "use strict";
 
@@ -30,8 +30,8 @@
   const SMART_STYLE_ID = "zld-style-smart";
   const ICON_STYLE_ID = "zld-style-icons";
   const GUARD_STYLE_ID = "zld-style-guard";
-  const CACHE_KEY = "zld_fast_cache_v6";
-  const SCHEMA_VERSION = 5;
+  const CACHE_KEY = "zld_fast_cache_v7";
+  const SCHEMA_VERSION = 6;
 
   function resolveEffectiveHost() {
     if (IS_TOP_FRAME && location.hostname) return location.hostname;
@@ -97,10 +97,12 @@
   const remoteRawTemp = new Map();         // url -> strippedCss (evicted right after compile; re-fetched from SW LRU on slider drag)
   const remoteCssPending = new Set();
 
-  // External SVG background-image & <img> SVG rescue (0 filter: invert hue corruption!)
+  // External SVG & transparent-cutout raster logo/icon rescue (0 filter: invert hue corruption!)
   const svgDataUriCache = new Map();       // `${svgUrl}|${fgHex}` -> rewritten data:image/svg+xml URI | null
   const svgPendingUrls = new Set();
   const pendingCssSvgRules = new Map();    // `${sel}\x1f${prop}` -> { sel, prop, svgUrl, imp }
+  const rasterRewriteCache = new Map();    // `${imgUrl}|${fgHex}` -> rewritten data:image/png URI | "skip"
+  const rasterPendingCbs = new Map();      // `${imgUrl}|${fgHex}` -> Array<(uri) => void>
 
   // Lightweight inline [style] / [bgcolor] + Tag-Agnostic IntersectionObserver safety net (0 offscreen DOM walks!)
   const guardEntries = new Map();
@@ -146,6 +148,10 @@ html[data-zld="oled"] {
   color: var(--zld-fg-primary, #c5cad3);
   border-color: var(--zld-border, #363b44);
 }
+:where(html[data-zld="smart"], html[data-zld="oled"]) :where(input[type="checkbox"], input[type="radio"]) {
+  color-scheme: dark;
+  accent-color: #4c8bf5;
+}
 html[data-zld="smart"] input:-webkit-autofill,
 html[data-zld="smart"] input:-webkit-autofill:hover,
 html[data-zld="smart"] input:-webkit-autofill:focus,
@@ -190,6 +196,10 @@ html[data-zld="oled"][data-zld-dim="1"] :is(img:hover, a:hover img):not([data-zl
 html[data-zld="smart"] img[data-zld-icoinv="1"],
 html[data-zld="oled"] img[data-zld-icoinv="1"] {
   filter: invert(0.83) hue-rotate(180deg) !important;
+}
+html[data-zld="smart"] img[data-zld-icoinv="2"],
+html[data-zld="oled"] img[data-zld-icoinv="2"] {
+  filter: none !important;
 }
 
 /* Universal Pure-CSS SVG & <svg><use href="#sprite"> Icon Rescue (0 JS / 0 RAM!) */
@@ -395,20 +405,23 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       neutralSat = isOled ? 0.045 : 0.065;
     }
 
-    // Daytime- & Nighttime-comfortable base floor (~13.2% #1f2228 in smart, ~4.2% #0a0b0d in oled)
+    // Daytime- & Nighttime-comfortable base floor (~13.2% #1f2228 in smart, ~5.6% #0d0f12 in oled)
     const baseFloor = isOled
-      ? clamp(0.042 + bgShift * 0.65, 0.0, 0.10)
+      ? clamp(0.056 + bgShift * 0.65, 0.0, 0.11)
       : clamp(0.132 + bgShift, 0.065, 0.20);
     // Recessed wells / wrappers (#22262c) < Elevated white cards (#282c34)
-    const wellL = clamp(baseFloor + (isOled ? 0.024 : 0.016), 0.04, 0.22);
-    const elevL = clamp(baseFloor + (isOled ? 0.052 : 0.042), 0.065, 0.25);
-    const borderL = clamp(elevL + 0.052, 0.135, 0.30);
+    const wellL = clamp(baseFloor + (isOled ? 0.026 : 0.016), 0.045, 0.22);
+    const elevL = clamp(baseFloor + (isOled ? 0.056 : 0.042), 0.075, 0.25);
+    const borderL = clamp(elevL + 0.050, 0.14, 0.30);
 
     const fgHue = warmth > 0.06 ? 40 / 360 : 216 / 360;
     const fgSat = warmth > 0.08 ? clamp((warmth - 0.04) * 0.28, 0.04, 0.13) : 0.07;
     const mutedL = clamp(fgTop - 0.18, 0.50, 0.70);
 
     const [fgR, fgG, fgB] = hslToRgb(fgHue, fgSat, fgTop);
+    const [mutR, mutG, mutB] = hslToRgb(fgHue, fgSat * 0.75, mutedL);
+    const [wellR, wellG, wellB] = hslToRgb(neutralHue, neutralSat, wellL);
+    const [bdR, bdG, bdB] = hslToRgb(neutralHue, neutralSat, borderL);
     const toCssRgb = (h, s, l) => {
       const [r, g, b] = hslToRgb(h, s, l);
       return `rgb(${r}, ${g}, ${b})`;
@@ -426,13 +439,19 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       neutralSat,
       fgHue,
       fgSat,
+      fgR,
+      fgG,
+      fgB,
       fgHex: rgbToHex(fgR, fgG, fgB),
+      fgMutedHex: rgbToHex(mutR, mutG, mutB),
+      wellHex: rgbToHex(wellR, wellG, wellB),
+      borderHex: rgbToHex(bdR, bdG, bdB),
       surfaceBase: toCssRgb(neutralHue, neutralSat, baseFloor),
-      surfaceWell: toCssRgb(neutralHue, neutralSat, wellL),
+      surfaceWell: `rgb(${wellR}, ${wellG}, ${wellB})`,
       surfaceElevated: toCssRgb(neutralHue, neutralSat, elevL),
-      border: toCssRgb(neutralHue, neutralSat, borderL),
+      border: `rgb(${bdR}, ${bdG}, ${bdB})`,
       fgPrimary: `rgb(${fgR}, ${fgG}, ${fgB})`,
-      fgMuted: toCssRgb(fgHue, fgSat * 0.75, mutedL),
+      fgMuted: `rgb(${mutR}, ${mutG}, ${mutB})`,
       cacheKey: `${settings.mode}|${settings.bgTone}|${settings.fgTone}|${settings.warmth}`
     };
   }
@@ -765,40 +784,90 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return null;
   }
 
-  // ---------- Brand-Safe SVG XML Color Rewriter (0 `filter: invert` Hue Corruption!) ----------
+  // ---------- True Color-Math Brand-Safe SVG XML & Inline SVG Rewriter ----------
 
-  const SVG_DARK_HEX_ATTR_RE = /\b(fill|stroke)\s*=\s*(['"])\s*(?:#(?:000(?:000)?|111(?:111)?|1[0-9a-f]{5}|2[0-9a-f]{5}|3[0-8][0-9a-f]{4}|222|333|444)|black|rgb\(\s*(?:[0-5]?\d)\s*,\s*(?:[0-5]?\d)\s*,\s*(?:[0-5]?\d)\s*\))\s*\2/gi;
-  const SVG_DARK_CSS_PROP_RE = /\b(fill|stroke)\s*:\s*(?:#(?:000(?:000)?|111(?:111)?|1[0-9a-f]{5}|2[0-9a-f]{5}|3[0-8][0-9a-f]{4}|222|333|444)|black|rgb\(\s*(?:[0-5]?\d)\s*,\s*(?:[0-5]?\d)\s*,\s*(?:[0-5]?\d)\s*\))(?=[;\s}"'])/gi;
+  const SVG_ATTR_COLOR_RE = /\b(fill|stroke|stop-color)\s*=\s*(['"])([^'"]+)\2/gi;
+  const SVG_CSS_COLOR_RE = /\b(fill|stroke|stop-color)\s*:\s*([^;}"']+)/gi;
 
-  function rewriteDarkSvgXml(rawSvg, fgHex) {
-    if (!rawSvg || rawSvg.length > 65_000) return null;
+  function mapSvgColorValue(rawVal, propName, isSmallControlBox, tokens) {
+    if (!rawVal) return null;
+    const v = rawVal.trim();
+    if (!v || v === "none" || v === "currentColor" || v.startsWith("url(") || v.startsWith("var(")) return null;
+    const c = parseColor(v);
+    if (!c || c.a < 0.25) return null;
+    const [, , , ch] = rgbToHsl(c.r, c.g, c.b);
+    const lum = relativeLuminance(c.r, c.g, c.b);
+
+    // 1. Dark & mid-dark neutral monochrome strokes/fills (#000000 .. #757575, including #0a0a0a, #0f172a, #484848, #666666)
+    if (ch < 0.16 && lum < 0.26) {
+      return lum < 0.13 ? tokens.fgHex : (tokens.fgMutedHex || tokens.fgHex);
+    }
+    // 2. Small square unchecked checkbox/radio SVG (`<= 28x28`) with white fill or light border
+    if (isSmallControlBox && ch < 0.10) {
+      if (propName === "fill" && lum > 0.80) return tokens.wellHex || "#23272e";
+      if (propName === "stroke" && lum >= 0.35) return tokens.borderHex || "#424957";
+    }
+    // All saturated brand hues (#ff6000 Trendyol orange, #5d3ebc n11 purple, payment badges) stay 100% untouched!
+    return null;
+  }
+
+  function isSmallCheckboxLikeSvg(svgXml) {
+    const open = svgXml.match(/^<svg\b[^>]*>/i);
+    if (!open) return false;
+    const tag = open[0];
+    let w = 0, h = 0;
+    const wm = tag.match(/\bwidth\s*=\s*['"]?(\d+(?:\.\d+)?)(?:px)?['"]?/i);
+    const hm = tag.match(/\bheight\s*=\s*['"]?(\d+(?:\.\d+)?)(?:px)?['"]?/i);
+    if (wm && hm) {
+      w = parseFloat(wm[1]);
+      h = parseFloat(hm[1]);
+    } else {
+      const vbm = tag.match(/\bviewBox\s*=\s*['"][-\d.]+\s+[-\d.]+\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)['"]/i);
+      if (vbm) { w = parseFloat(vbm[1]); h = parseFloat(vbm[2]); }
+    }
+    return w >= 10 && w <= 28 && h >= 10 && h <= 28 && Math.abs(w - h) <= 4 && /<(?:rect|circle)\b/i.test(svgXml);
+  }
+
+  function rewriteDarkSvgXml(rawSvg, tokensOrHex) {
+    if (!rawSvg || rawSvg.length > 130_000) return null;
+    const tokens = typeof tokensOrHex === "string"
+      ? { fgHex: tokensOrHex, fgMutedHex: tokensOrHex, wellHex: "#23272e", borderHex: "#424957" }
+      : tokensOrHex;
     const svgStart = rawSvg.search(/<svg[\s>]/i);
     if (svgStart === -1) return null;
-    if (/<image[\s>]/i.test(rawSvg)) return null; // skip raster-embedded SVGs
-    // Skip multi-layer payment/flag badges that carry their own full white background rect
-    if (/<rect[^>]+width\s*=\s*['"]100%['"][^>]+fill\s*=\s*['"](?:#fff(?:fff)?|white)['"]/i.test(rawSvg)) {
+    if (/<image[\s>]/i.test(rawSvg)) return null;
+
+    let xml = rawSvg.slice(svgStart);
+    const smallCtrl = isSmallCheckboxLikeSvg(xml);
+
+    // Skip multi-layer payment/flag badges that carry a full 100% white card plate (unless it's a tiny <=28px checkbox SVG)
+    if (!smallCtrl && /<rect[^>]+width\s*=\s*['"]100%['"][^>]+fill\s*=\s*['"](?:#fff(?:fff)?|white)['"]/i.test(xml)) {
       return null;
     }
 
-    let xml = rawSvg.slice(svgStart);
     let changed = false;
 
-    xml = xml.replace(SVG_DARK_HEX_ATTR_RE, (_m, attr, q) => {
+    xml = xml.replace(SVG_ATTR_COLOR_RE, (full, attr, q, val) => {
+      const mapped = mapSvgColorValue(val, attr.toLowerCase(), smallCtrl, tokens);
+      if (!mapped) return full;
       changed = true;
-      return `${attr}=${q}${fgHex}${q}`;
+      return `${attr}=${q}${mapped}${q}`;
     });
 
-    xml = xml.replace(SVG_DARK_CSS_PROP_RE, (_m, prop) => {
+    xml = xml.replace(SVG_CSS_COLOR_RE, (full, prop, val) => {
+      const bang = /\s*!important\s*$/i.test(val) ? " !important" : "";
+      const cleanVal = bang ? val.replace(/\s*!important\s*$/i, "") : val;
+      const mapped = mapSvgColorValue(cleanVal, prop.toLowerCase(), smallCtrl, tokens);
+      if (!mapped) return full;
       changed = true;
-      return `${prop}:${fgHex}`;
+      return `${prop}:${mapped}${bang}`;
     });
 
     // If <svg> has shapes without explicit fill/stroke (defaulting to SVG black #000!), set root fill=fgHex
-    // (any child path with fill="#5d3ebc" or fill="#ff6000" or fill="none" overrides root fill automatically!)
     const openTagMatch = xml.match(/^<svg\b[^>]*>/i);
     if (openTagMatch && !/\bfill\s*=/i.test(openTagMatch[0])) {
       if (/<(?:path|polygon|circle|rect|g|use)\b/i.test(xml)) {
-        xml = xml.replace(/^<svg\b/i, `<svg fill="${fgHex}"`);
+        xml = xml.replace(/^<svg\b/i, `<svg fill="${tokens.fgHex}"`);
         changed = true;
       }
     }
@@ -807,7 +876,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
   }
 
-  function rewriteInlineSvgDataUri(cssVal, fgHex) {
+  function rewriteInlineSvgDataUri(cssVal, tokens) {
     if (!cssVal || !/data:image\/svg\+xml/i.test(cssVal)) return null;
     let changed = false;
     const out = cssVal.replace(/url\(\s*(['"]?)(data:image\/svg\+xml[^'")]+)\1\s*\)/gi, (full, q, dataUri) => {
@@ -825,7 +894,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       } catch {
         return full;
       }
-      const nextUri = rewriteDarkSvgXml(decoded, fgHex);
+      const nextUri = rewriteDarkSvgXml(decoded, tokens);
       if (!nextUri) return full;
       changed = true;
       const quote = q || '"';
@@ -852,8 +921,8 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     }
   }
 
-  function requestSvgRewrite(svgUrl, fgHex, onReady) {
-    const cacheKey = `${svgUrl}|${fgHex}`;
+  function requestSvgRewrite(svgUrl, tokens, onReady) {
+    const cacheKey = `${svgUrl}|${tokens.fgHex}`;
     if (svgDataUriCache.has(cacheKey)) {
       onReady(svgDataUriCache.get(cacheKey));
       return;
@@ -863,8 +932,8 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
     const handleRaw = (svgXml) => {
       svgPendingUrls.delete(cacheKey);
-      const rewritten = svgXml ? rewriteDarkSvgXml(svgXml, fgHex) : null;
-      if (svgDataUriCache.size > 120) svgDataUriCache.clear();
+      const rewritten = svgXml ? rewriteDarkSvgXml(svgXml, tokens) : null;
+      if (svgDataUriCache.size > 140) svgDataUriCache.clear();
       svgDataUriCache.set(cacheKey, rewritten);
       onReady(rewritten);
     };
@@ -887,25 +956,77 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       });
   }
 
+  function rescueSingleSvgImg(img, tokens) {
+    const origSrc = img.getAttribute("data-zld-orig-src") || img.getAttribute("src") || "";
+    if (!origSrc || origSrc.startsWith("data:") || !/\.svg(?:$|[?#])/i.test(origSrc)) return;
+    const absUrl = resolveUrlSafe(origSrc, location.href);
+    if (!absUrl.startsWith("http://") && !absUrl.startsWith("https://")) return;
+
+    requestSvgRewrite(absUrl, tokens, (dataUri) => {
+      if (!smartEngineActive || !img.isConnected || !dataUri) return;
+      if (!img.hasAttribute("data-zld-orig-src")) {
+        img.setAttribute("data-zld-orig-src", origSrc);
+      }
+      if (img.getAttribute("src") !== dataUri) {
+        img.setAttribute("src", dataUri);
+      }
+    });
+  }
+
   function rescueSvgImgElements(root, tokens) {
-    if (!root || !root.querySelectorAll) return;
+    if (!root) return;
+    if (root.nodeType === 1 && root.tagName === "IMG") {
+      rescueSingleSvgImg(root, tokens);
+      return;
+    }
+    if (!root.querySelectorAll) return;
     const imgs = root.querySelectorAll('img[src*=".svg" i], img[data-zld-orig-src]');
     for (let i = 0; i < imgs.length; i++) {
-      const img = imgs[i];
-      const origSrc = img.getAttribute("data-zld-orig-src") || img.getAttribute("src") || "";
-      if (!origSrc || origSrc.startsWith("data:")) continue;
-      const absUrl = resolveUrlSafe(origSrc, location.href);
-      if (!absUrl.startsWith("http://") && !absUrl.startsWith("https://")) continue;
+      rescueSingleSvgImg(imgs[i], tokens);
+    }
+  }
 
-      requestSvgRewrite(absUrl, tokens.fgHex, (dataUri) => {
-        if (!smartEngineActive || !img.isConnected || !dataUri) return;
-        if (!img.hasAttribute("data-zld-orig-src")) {
-          img.setAttribute("data-zld-orig-src", origSrc);
+  function rescueInlineSvgElements(root, tokens) {
+    if (!root) return;
+    const isRootSvg = Boolean(root.tagName && root.tagName.toLowerCase() === "svg");
+    if (!isRootSvg && !root.querySelectorAll) return;
+    const svgs = isRootSvg ? [root] : root.querySelectorAll("svg");
+    for (let i = 0; i < svgs.length; i++) {
+      const svg = svgs[i];
+      const wAttr = parseFloat(svg.getAttribute("width") || "0");
+      const hAttr = parseFloat(svg.getAttribute("height") || "0");
+      const smallCtrl = wAttr >= 10 && wAttr <= 28 && hAttr >= 10 && hAttr <= 28 && Math.abs(wAttr - hAttr) <= 4;
+      const shapes = svg.querySelectorAll("[fill], [stroke], [stop-color], style");
+      for (let j = 0; j < shapes.length; j++) {
+        const node = shapes[j];
+        if (node.tagName === "STYLE" || node.tagName === "style") {
+          const origCss = node.getAttribute("data-zld-orig-css") ?? node.textContent ?? "";
+          let cssChanged = false;
+          const nextCss = origCss.replace(SVG_CSS_COLOR_RE, (full, prop, val) => {
+            const bang = /\s*!important\s*$/i.test(val) ? " !important" : "";
+            const cleanVal = bang ? val.replace(/\s*!important\s*$/i, "") : val;
+            const mapped = mapSvgColorValue(cleanVal, prop.toLowerCase(), smallCtrl, tokens);
+            if (!mapped) return full;
+            cssChanged = true;
+            return `${prop}:${mapped}${bang}`;
+          });
+          if (cssChanged && node.textContent !== nextCss) {
+            if (!node.hasAttribute("data-zld-orig-css")) node.setAttribute("data-zld-orig-css", origCss);
+            node.textContent = nextCss;
+          }
+          continue;
         }
-        if (img.getAttribute("src") !== dataUri) {
-          img.setAttribute("src", dataUri);
+        for (const attr of ["fill", "stroke", "stop-color"]) {
+          const origKey = `data-zld-orig-${attr}`;
+          const raw = node.getAttribute(origKey) ?? node.getAttribute(attr);
+          if (!raw) continue;
+          const mapped = mapSvgColorValue(raw, attr, smallCtrl, tokens);
+          if (mapped && node.getAttribute(attr) !== mapped) {
+            if (!node.hasAttribute(origKey)) node.setAttribute(origKey, raw);
+            node.setAttribute(attr, mapped);
+          }
         }
-      });
+      }
     }
   }
 
@@ -1256,15 +1377,15 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return changed ? replaced : null;
   }
 
-  // Detect CSS `background-image: url("...svg")` or small PNG sprite icon rules (`🔍`, `📍`, `🛒`, `♡`)
+  // Detect CSS `background-image: url("...svg")` or small PNG sprite icon rules (`🔍`, `📍`, `🛒`, `♡`, `.i-user`, `.account-icon`)
   const CSS_URL_EXTRACT_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/i;
-  const PURE_ICON_PSEUDO_SEL_RE = /(?::before|:after|\bi\.[a-z0-9_-]+|\[class\*=["']?(?:ico|sprite)[^"']*["']?\])\s*$/i;
+  const PURE_ICON_PSEUDO_SEL_RE = /(?::before|:after|(?:^|[\s>+~])i(?:\.[a-z0-9_-]+)?|\.(?:i|ico|icon)[-_][a-z0-9_-]+|\.[a-z0-9_-]*[-_](?:ico|icon|sprite)|\[class\*=["']?(?:ico|sprite)[^"']*["']?\])\s*$/i;
 
   function maybeHandleBackgroundIconUrl(rawBgImg, style, selectorText, imp, tokens, sheetHref, outDecls) {
     if (!rawBgImg || !selectorText) return;
     // 1. Inline data:image/svg+xml background icon
     if (/data:image\/svg\+xml/i.test(rawBgImg)) {
-      const rewrittenData = rewriteInlineSvgDataUri(rawBgImg, tokens.fgHex);
+      const rewrittenData = rewriteInlineSvgDataUri(rawBgImg, tokens);
       if (rewrittenData) {
         outDecls.push(`background-image: ${rewrittenData}${imp}`);
       }
@@ -1291,7 +1412,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (uri) outDecls.push(`background-image: url("${uri}")${imp}`);
       } else if (pendingCssSvgRules.size < 160) {
         pendingCssSvgRules.set(`${selectorText}\x1f${absUrl}`, { sel: selectorText, svgUrl: absUrl, imp });
-        requestSvgRewrite(absUrl, tokens.fgHex, (uri) => {
+        requestSvgRewrite(absUrl, tokens, (uri) => {
           if (uri && smartEngineActive) {
             renderIconOverridesStyle(computePaletteTokens(currentEffective));
           }
@@ -1300,13 +1421,14 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       return;
     }
 
-    // 3. Small raster PNG/WebP sprite icon on pure icon pseudo-element / <i> tag (`<= 38x38`, transparent bg)
+    // 3. Small raster PNG/WebP sprite icon on pure icon pseudo-element / <i> tag (`<= 42x42`, transparent bg)
     if (/\.(?:png|webp|gif)(?:$|[?#])/i.test(absUrl) && PURE_ICON_PSEUDO_SEL_RE.test(selectorText)) {
       const w = parseFloat(style.getPropertyValue("width"));
       const h = parseFloat(style.getPropertyValue("height"));
       const bgCol = style.getPropertyValue("background-color").trim();
-      if (w >= 10 && w <= 38 && h >= 10 && h <= 38 && (!bgCol || isTransparentKeyword(bgCol))) {
-        outDecls.push(`filter: invert(0.82) hue-rotate(180deg)${imp}`);
+      const sizeOk = (Number.isNaN(w) && Number.isNaN(h)) || (w >= 10 && w <= 42 && h >= 10 && h <= 42);
+      if (sizeOk && (!bgCol || isTransparentKeyword(bgCol))) {
+        outDecls.push(`filter: invert(0.83) hue-rotate(180deg)${imp}`);
       }
     }
   }
@@ -2012,11 +2134,12 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       }
       if (decls.length > 0) {
         const dStr = decls.join("; ");
-        lightRules.push(`html[data-zld="smart"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]), html[data-zld="oled"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]) { ${dStr}; }`);
-        shadowRules.push(`:is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]) { ${dStr}; }`);
         if (entry.isPseudo) {
           lightRules.push(`html[data-zld="smart"] [data-zld-fbb="${entry.id}"]::before, html[data-zld="oled"] [data-zld-fbb="${entry.id}"]::before, html[data-zld="smart"] [data-zld-fba="${entry.id}"]::after, html[data-zld="oled"] [data-zld-fba="${entry.id}"]::after { ${dStr}; }`);
           shadowRules.push(`[data-zld-fbb="${entry.id}"]::before, [data-zld-fba="${entry.id}"]::after { ${dStr}; }`);
+        } else {
+          lightRules.push(`html[data-zld="smart"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]), html[data-zld="oled"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]) { ${dStr}; }`);
+          shadowRules.push(`:is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]) { ${dStr}; }`);
         }
       }
     }
@@ -2134,56 +2257,206 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return false;
   }
 
-  // Rescue small (12..38px) transparent-cutout dark monochrome raster PNG/WebP UI icons (never touches photos!)
-  function inspectSmallCutoutRasterIcon(img) {
-    if (!img || img.hasAttribute("data-zld-icoinv") || img.hasAttribute("data-zld-orig-src")) return;
-    const src = img.getAttribute("src") || "";
-    if (!src || /\.svg(?:$|[?#])/i.test(src) || /^data:image\/svg/i.test(src)) return;
+  // Pixel-Selective Transparent-Cutout Raster Wordmark & Icon Rescue
+  // Rewrites ONLY dark monochrome pixels (`#000` `"trendyol"`, dark icons) -> `fgPrimary` while keeping brand pixels (`#ff6000` `"plus"`, purple, etc.) 100% untouched & never touching product photos!
+  function rewriteCutoutDrawableToDataUrl(drawable, natW, natH, tokens) {
+    const w = clamp(Math.round(natW || 32), 10, 320);
+    const h = clamp(Math.round(natH || 32), 10, 96);
+    if (!cutoutProbeCanvas) {
+      cutoutProbeCanvas = document.createElement("canvas");
+      cutoutProbeCtx = cutoutProbeCanvas.getContext("2d", { willReadFrequently: true });
+    }
+    cutoutProbeCanvas.width = w;
+    cutoutProbeCanvas.height = h;
+    cutoutProbeCtx.clearRect(0, 0, w, h);
+    cutoutProbeCtx.drawImage(drawable, 0, 0, w, h);
+    const imgData = cutoutProbeCtx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+    const totalPx = w * h;
+    let transparentPx = 0;
+    let opaquePx = 0;
+    let darkMonoPx = 0;
+    let lightMonoPx = 0;
+
+    for (let p = 0; p < d.length; p += 4) {
+      const a = d[p + 3];
+      if (a < 40) {
+        transparentPx++;
+      } else {
+        opaquePx++;
+        const [, , , ch] = rgbToHsl(d[p], d[p + 1], d[p + 2]);
+        const lum = relativeLuminance(d[p], d[p + 1], d[p + 2]);
+        if (a >= 75 && ch < 0.16 && lum < 0.24) {
+          darkMonoPx++;
+        } else if (a >= 140 && ch < 0.14 && lum > 0.55) {
+          lightMonoPx++;
+        }
+      }
+    }
+
+    // Must be a true transparent-cutout graphic (>= 16% transparent background), have dark ink, and NOT be an App Store / QR badge that already carries white text
+    if (transparentPx / totalPx < 0.16 || opaquePx < 8 || darkMonoPx < 8 || lightMonoPx / opaquePx >= 0.12) {
+      return null;
+    }
+
+    const fgR = tokens.fgR ?? 197;
+    const fgG = tokens.fgG ?? 202;
+    const fgB = tokens.fgB ?? 211;
+    for (let p = 0; p < d.length; p += 4) {
+      if (d[p + 3] < 10) continue;
+      const [, , , ch] = rgbToHsl(d[p], d[p + 1], d[p + 2]);
+      if (ch >= 0.16) continue; // Keep brand colors (Trendyol orange "plus", n11 purple, etc.) 100% original!
+      const lum = relativeLuminance(d[p], d[p + 1], d[p + 2]);
+      if (lum < 0.26) {
+        const t = lum / 0.26;
+        d[p]     = Math.round(fgR * (1 - t * 0.22));
+        d[p + 1] = Math.round(fgG * (1 - t * 0.22));
+        d[p + 2] = Math.round(fgB * (1 - t * 0.22));
+      }
+    }
+    cutoutProbeCtx.putImageData(imgData, 0, 0);
+    return cutoutProbeCanvas.toDataURL("image/png");
+  }
+
+  function requestCrossOriginCutoutRewrite(absUrl, tokens, onDone) {
+    const cacheKey = `${absUrl}|${tokens.fgHex}`;
+    if (rasterRewriteCache.has(cacheKey)) {
+      const hit = rasterRewriteCache.get(cacheKey);
+      onDone(hit === "skip" ? null : hit);
+      return;
+    }
+    if (rasterPendingCbs.has(cacheKey)) {
+      rasterPendingCbs.get(cacheKey).push(onDone);
+      return;
+    }
+    rasterPendingCbs.set(cacheKey, [onDone]);
+
+    const finish = (uri) => {
+      if (rasterRewriteCache.size > 90) rasterRewriteCache.clear();
+      rasterRewriteCache.set(cacheKey, uri || "skip");
+      const cbs = rasterPendingCbs.get(cacheKey) || [];
+      rasterPendingCbs.delete(cacheKey);
+      for (let i = 0; i < cbs.length; i++) cbs[i](uri);
+    };
+
+    try {
+      chrome.runtime.sendMessage({ type: "FETCH_IMG", url: absUrl }, (res) => {
+        if (chrome.runtime.lastError || !res || !res.ok || !res.dataUri) {
+          finish(null);
+          return;
+        }
+        if (res.dataUri.startsWith("data:image/svg+xml")) {
+          try {
+            const comma = res.dataUri.indexOf(",");
+            const xml = comma !== -1 ? atob(res.dataUri.slice(comma + 1)) : "";
+            finish(rewriteDarkSvgXml(xml, tokens));
+          } catch {
+            finish(null);
+          }
+          return;
+        }
+        const loader = new Image();
+        loader.onload = () => {
+          try {
+            finish(rewriteCutoutDrawableToDataUrl(loader, loader.naturalWidth, loader.naturalHeight, tokens));
+          } catch {
+            finish(null);
+          }
+        };
+        loader.onerror = () => finish(null);
+        loader.src = res.dataUri;
+      });
+    } catch {
+      finish(null);
+    }
+  }
+
+  function rescueTransparentCutoutRasterImg(img, tokens) {
+    if (!img) return;
+    const origSrc = img.getAttribute("data-zld-orig-src") || img.getAttribute("src") || "";
+    if (!origSrc || /\.svg(?:$|[?#])/i.test(origSrc) || /^data:image\/svg/i.test(origSrc)) return;
+    if (img.getAttribute("data-zld-icoinv-key") === tokens.fgHex) return;
+
+    const applyUri = (outUri) => {
+      if (!smartEngineActive || !img.isConnected) return;
+      img.setAttribute("data-zld-icoinv-key", tokens.fgHex);
+      if (!outUri) return;
+      if (!img.hasAttribute("data-zld-orig-src")) {
+        img.setAttribute("data-zld-orig-src", origSrc);
+      }
+      img.setAttribute("data-zld-icoinv", "2");
+      if (img.getAttribute("src") !== outUri) {
+        img.setAttribute("src", outUri);
+      }
+    };
 
     const tryProbe = () => {
       if (!smartEngineActive || !img.isConnected || !img.complete || img.naturalWidth <= 0) return;
       const rect = img.getBoundingClientRect();
-      if (rect.width < 12 || rect.width > 38 || rect.height < 12 || rect.height > 38) return;
-      const bgLum = findEffectiveOpaqueBgLuminance(img.parentElement);
-      if (bgLum !== null && bgLum >= 0.25) return;
+      const isIconBox = rect.width >= 10 && rect.width <= 46 && rect.height >= 10 && rect.height <= 46;
+      const isLogoBox = (
+        rect.height >= 10 &&
+        rect.height <= 60 &&
+        rect.width >= 20 &&
+        rect.width <= 320 &&
+        (rect.width >= rect.height * 1.7 || Boolean(img.closest && img.closest("header, nav, footer, [class*='logo' i], [id*='logo' i]")))
+      );
+      if (!isIconBox && !isLogoBox) return;
 
-      try {
-        if (!cutoutProbeCanvas) {
-          cutoutProbeCanvas = document.createElement("canvas");
-          cutoutProbeCanvas.width = 16;
-          cutoutProbeCanvas.height = 16;
-          cutoutProbeCtx = cutoutProbeCanvas.getContext("2d", { willReadFrequently: true });
+      const bgLum = findEffectiveOpaqueBgLuminance(img.parentElement);
+      if (bgLum !== null && bgLum >= 0.28) return;
+
+      const curTokens = computePaletteTokens(currentEffective);
+      // 1. Try zero-IPC direct canvas read (succeeds for same-origin and data: images)
+      if (!img.hasAttribute("data-zld-orig-src")) {
+        try {
+          const directOut = rewriteCutoutDrawableToDataUrl(img, img.naturalWidth, img.naturalHeight, curTokens);
+          applyUri(directOut);
+          return;
+        } catch {
+          // Cross-origin CDN image (e.g. cdn.dsmcdn.com) -> fall through to CORS-exempt Service Worker fetch
         }
-        cutoutProbeCtx.clearRect(0, 0, 16, 16);
-        cutoutProbeCtx.drawImage(img, 0, 0, 16, 16);
-        const d = cutoutProbeCtx.getImageData(0, 0, 16, 16).data;
-        let transparentPx = 0;
-        let opaquePx = 0;
-        let darkMonoPx = 0;
-        for (let p = 0; p < d.length; p += 4) {
-          if (d[p + 3] < 45) {
-            transparentPx++;
-          } else {
-            opaquePx++;
-            const [, , , ch] = rgbToHsl(d[p], d[p + 1], d[p + 2]);
-            if (ch < 0.12 && relativeLuminance(d[p], d[p + 1], d[p + 2]) < 0.15) {
-              darkMonoPx++;
-            }
-          }
-        }
-        if (transparentPx >= 75 && opaquePx >= 8 && darkMonoPx / opaquePx >= 0.78) {
-          img.setAttribute("data-zld-icoinv", "1");
-        }
-      } catch {
-        // Cross-origin raster image — leave untouched so product thumbnails are never inverted
+      }
+
+      const absUrl = resolveUrlSafe(origSrc, location.href);
+      if (absUrl.startsWith("http://") || absUrl.startsWith("https://")) {
+        requestCrossOriginCutoutRewrite(absUrl, curTokens, applyUri);
       }
     };
 
-    if (img.complete) tryProbe();
+    if (img.complete && img.naturalWidth > 0) tryProbe();
     else img.addEventListener("load", tryProbe, { once: true });
   }
 
-  // Tag-Agnostic Viewport-Only Rendered Invariant Check (`*`, Web Components, `::before`/`::after`, Mask Icons, Contrast Invariant)
+  function isSwitchThumbOrColorSwatch(el, rect, cs, bgParsed) {
+    if (rect.width > 36 || rect.height > 36) return false;
+    if (el.childElementCount > 0 || FORM_TAGS.has(el.tagName)) return false;
+    if (el.textContent && el.textContent.trim().length > 0) return false;
+
+    // 1. Explicit product color-filter swatch dot
+    if (bgParsed) {
+      const [, , , ch] = rgbToHsl(bgParsed.r, bgParsed.g, bgParsed.b);
+      if (ch >= 0.14) return true;
+    }
+    if (el.closest && el.closest('[class*="swatch" i], [class*="color-item" i], [class*="color-filter" i], [class*="renk" i]')) {
+      return true;
+    }
+
+    // 2. Round toggle-switch knob sitting inside a compact pill-shaped switch track
+    if (rect.width <= 28 && rect.height <= 28 && el.parentElement) {
+      const rad = parseFloat(cs.borderTopLeftRadius) || 0;
+      const isRound = rad >= rect.height * 0.36 || (cs.borderRadius && cs.borderRadius.includes("50%"));
+      if (isRound) {
+        const pRect = el.parentElement.getBoundingClientRect();
+        if (pRect.width >= 24 && pRect.width <= 68 && pRect.height >= 12 && pRect.height <= 38 && pRect.width >= rect.width * 1.32) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Tag-Agnostic Viewport-Only Rendered Invariant Check (`*`, Web Components, `::before`/`::after`, Mask Icons, Checkboxes, Icon-Fonts, Contrast Invariant)
   function verifyRenderedElement(el, rect, tokens) {
     if (!el || el.nodeType !== 1 || !el.isConnected || (el instanceof SVGElement)) return;
     const tag = el.tagName;
@@ -2211,23 +2484,25 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       return;
     }
 
-    const isTinyEmptySwatch = (
-      el.childElementCount === 0 &&
-      !FORM_TAGS.has(tag) &&
-      !(el.textContent && el.textContent.trim().length > 0) &&
-      rect.width <= 34 &&
-      rect.height <= 34
-    );
-
     let fbBg = "";
     let fbBgImg = "";
     let fbFg = "";
+    let fbBd = "";
 
     const bgStr = cs.backgroundColor;
-    if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent" && !isTinyEmptySwatch) {
+    if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent") {
       const bgParsed = parseColor(bgStr);
-      if (bgParsed && bgParsed.a >= 0.16 && relativeLuminance(bgParsed.r, bgParsed.g, bgParsed.b) >= 0.40) {
-        fbBg = bgStr;
+      if (bgParsed && bgParsed.a >= 0.16 && relativeLuminance(bgParsed.r, bgParsed.g, bgParsed.b) >= 0.38) {
+        if (!isSwitchThumbOrColorSwatch(el, rect, cs, bgParsed)) {
+          fbBg = bgStr;
+          // Keep custom checkbox / switch track borders crisp when darkening their white/gray interior
+          if (rect.width <= 60 && rect.height <= 36 && parseFloat(cs.borderTopWidth) >= 0.5) {
+            const bdParsed = parseColor(cs.borderTopColor);
+            if (bdParsed && bdParsed.a >= 0.2 && relativeLuminance(bdParsed.r, bdParsed.g, bdParsed.b) >= 0.35) {
+              fbBd = cs.borderTopColor;
+            }
+          }
+        }
       }
     }
 
@@ -2238,36 +2513,55 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       }
     }
 
-    // 2. Check active ::before / ::after card backdrop overlays
-    if (rect.width > 24 && rect.height > 16) {
-      const bef = getComputedStyle(el, "::before");
-      if (bef && bef.content && bef.content !== "none" && bef.content !== "normal") {
-        const bCol = parseColor(bef.backgroundColor);
-        if (bCol && bCol.a >= 0.2 && relativeLuminance(bCol.r, bCol.g, bCol.b) >= 0.42) {
-          const pId = getOrCreateGuardId(bef.backgroundColor, "bg", "", "", "", true);
-          if (pId) el.setAttribute("data-zld-fbb", pId);
+    // 2. Check active ::before / ::after overlays, custom 16x16 checkboxes, and icon-font glyphs (`<i class="icon">::before`)
+    if (rect.width >= 10 && rect.height >= 10) {
+      for (const [pseudo, attrName] of [["::before", "data-zld-fbb"], ["::after", "data-zld-fba"]]) {
+        const ps = getComputedStyle(el, pseudo);
+        if (!ps || !ps.content || ps.content === "none" || ps.content === "normal") continue;
+        let pBg = "";
+        let pFg = "";
+        let pBd = "";
+        const pCol = parseColor(ps.backgroundColor);
+        if (pCol && pCol.a >= 0.2 && relativeLuminance(pCol.r, pCol.g, pCol.b) >= 0.40) {
+          const pw = parseFloat(ps.width) || rect.width;
+          const ph = parseFloat(ps.height) || rect.height;
+          const rad = parseFloat(ps.borderTopLeftRadius) || 0;
+          const isPseudoSwitchKnob = pw <= 28 && ph <= 28 && (rad >= ph * 0.36 || (ps.borderRadius && ps.borderRadius.includes("50%"))) && rect.width >= pw * 1.32 && rect.width <= 68;
+          if (!isPseudoSwitchKnob) {
+            pBg = ps.backgroundColor;
+            if (pw <= 40 && ph <= 40 && parseFloat(ps.borderTopWidth) >= 0.5) {
+              const pBdCol = parseColor(ps.borderTopColor);
+              if (pBdCol && pBdCol.a >= 0.2 && relativeLuminance(pBdCol.r, pBdCol.g, pBdCol.b) >= 0.35) {
+                pBd = ps.borderTopColor;
+              }
+            }
+          }
         }
-      }
-      const aft = getComputedStyle(el, "::after");
-      if (aft && aft.content && aft.content !== "none" && aft.content !== "normal") {
-        const aCol = parseColor(aft.backgroundColor);
-        if (aCol && aCol.a >= 0.2 && relativeLuminance(aCol.r, aCol.g, aCol.b) >= 0.42) {
-          const pId = getOrCreateGuardId(aft.backgroundColor, "bg", "", "", "", true);
-          if (pId) el.setAttribute("data-zld-fba", pId);
+        // Rescue dark icon-font glyphs (`content: "\e901"`) on ::before / ::after
+        if (ps.content !== '""' && ps.content !== "''") {
+          const pFgCol = parseColor(ps.color);
+          if (pFgCol && pFgCol.a >= 0.25 && relativeLuminance(pFgCol.r, pFgCol.g, pFgCol.b) < 0.30) {
+            pFg = ps.color;
+          }
+        }
+        if (pBg || pFg || pBd) {
+          const pId = getOrCreateGuardId(pBg, "bg", "", pFg, pBd, true);
+          if (pId) el.setAttribute(attrName, pId);
         }
       }
     }
 
-    // 3. Direct text contrast invariant (neither black-on-black NOR white-on-white can survive!)
-    if (hasDirectText(el) || FORM_TAGS.has(tag)) {
+    // 3. Direct text & icon-element contrast invariant (neither black-on-black NOR white-on-white can survive!)
+    const isIconCarrier = tag === "I" || (el.childElementCount === 0 && rect.width <= 40 && rect.height <= 40);
+    if (hasDirectText(el) || FORM_TAGS.has(tag) || isIconCarrier) {
       const fgStr = cs.color;
       const fgParsed = fgStr ? parseColor(fgStr) : null;
       if (fgParsed && fgParsed.a >= 0.25) {
         const fgLum = relativeLuminance(fgParsed.r, fgParsed.g, fgParsed.b);
         if (fgLum < 0.30) {
-          const hasPhotoBg = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent");
+          const hasPhotoBg = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent") && !isIconCarrier;
           if (!hasPhotoBg) fbFg = fgStr;
-        } else if (fgLum > 0.45 && !fbBg) {
+        } else if (fgLum > 0.45 && !fbBg && !isIconCarrier) {
           // Verify ancestor backdrop isn't still bright white
           let anc = el.parentElement;
           let hops = 0;
@@ -2289,9 +2583,9 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       }
     }
 
-    if (fbBg || fbBgImg || fbFg) {
+    if (fbBg || fbBgImg || fbFg || fbBd) {
       const isCanvasEl = el === document.body || el.id === "app" || el.id === "__next" || el.id === "__nuxt" || el.id === "root";
-      const gid = getOrCreateGuardId(fbBg, isCanvasEl ? "bg-canvas" : "bg", fbBgImg, fbFg, "");
+      const gid = getOrCreateGuardId(fbBg, isCanvasEl ? "bg-canvas" : "bg", fbBgImg, fbFg, fbBd);
       if (gid) el.setAttribute("data-zld-fb", gid);
     }
   }
@@ -2312,13 +2606,14 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return viewportObserver;
   }
 
-  function observeViewportCandidates(root) {
+  function observeViewportCandidates(root, tokens) {
     if (!smartEngineActive || !root) return;
     const io = ensureViewportObserver();
     if (!io) return;
+    const curTokens = tokens || computePaletteTokens(currentEffective);
     if (root.nodeType === 1 && !(root instanceof SVGElement)) {
       if (root.tagName === "IMG") {
-        inspectSmallCutoutRasterIcon(root);
+        rescueTransparentCutoutRasterImg(root, curTokens);
       } else if (!NON_VISUAL_TAGS.has(root.tagName)) {
         io.observe(root);
       }
@@ -2331,7 +2626,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (node instanceof SVGElement) continue;
         const t = node.tagName;
         if (t === "IMG") {
-          inspectSmallCutoutRasterIcon(node);
+          rescueTransparentCutoutRasterImg(node, curTokens);
         } else if (!NON_VISUAL_TAGS.has(t)) {
           io.observe(node);
         }
@@ -2373,24 +2668,41 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     }
 
     rescueSvgImgElements(root, tokens);
-    observeViewportCandidates(root);
+    rescueInlineSvgElements(root, tokens);
+    observeViewportCandidates(root, tokens);
   }
 
   function clearAllInlineAndSvgMarks() {
     if (!document.documentElement) return;
-    const marked = document.querySelectorAll("[data-zld-inl], [data-zld-fb], [data-zld-fbb], [data-zld-fba], [data-zld-icoinv]");
+    const marked = document.querySelectorAll("[data-zld-inl], [data-zld-fb], [data-zld-fbb], [data-zld-fba], [data-zld-icoinv], [data-zld-icoinv-key]");
     for (let i = 0; i < marked.length; i++) {
       marked[i].removeAttribute("data-zld-inl");
       marked[i].removeAttribute("data-zld-fb");
       marked[i].removeAttribute("data-zld-fbb");
       marked[i].removeAttribute("data-zld-fba");
       marked[i].removeAttribute("data-zld-icoinv");
+      marked[i].removeAttribute("data-zld-icoinv-key");
     }
     const swappedImgs = document.querySelectorAll("img[data-zld-orig-src]");
     for (let i = 0; i < swappedImgs.length; i++) {
       const orig = swappedImgs[i].getAttribute("data-zld-orig-src");
       if (orig) swappedImgs[i].setAttribute("src", orig);
       swappedImgs[i].removeAttribute("data-zld-orig-src");
+    }
+    const moddedSvgNodes = document.querySelectorAll("[data-zld-orig-fill], [data-zld-orig-stroke], [data-zld-orig-stop-color], style[data-zld-orig-css]");
+    for (let i = 0; i < moddedSvgNodes.length; i++) {
+      const n = moddedSvgNodes[i];
+      if (n.hasAttribute("data-zld-orig-css")) {
+        n.textContent = n.getAttribute("data-zld-orig-css");
+        n.removeAttribute("data-zld-orig-css");
+      }
+      for (const attr of ["fill", "stroke", "stop-color"]) {
+        const k = `data-zld-orig-${attr}`;
+        if (n.hasAttribute(k)) {
+          n.setAttribute(attr, n.getAttribute(k));
+          n.removeAttribute(k);
+        }
+      }
     }
     for (let i = 0; i < trackedShadowRefs.length; i++) {
       const sr = trackedShadowRefs[i].deref();
@@ -2501,6 +2813,16 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
                 }
               }, 110);
             }
+          } else if (attr === "src") {
+            if (target.tagName === "IMG") {
+              const s = target.getAttribute("src") || "";
+              if (!s.startsWith("data:")) {
+                target.removeAttribute("data-zld-orig-src");
+                target.removeAttribute("data-zld-icoinv");
+                target.removeAttribute("data-zld-icoinv-key");
+                pendingInlineNodes.add(target);
+              }
+            }
           } else if (attr === "style") {
             const st = target.getAttribute("style") || "";
             if (st.includes("--")) {
@@ -2524,12 +2846,12 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       }
     });
 
-    // Zero `characterData` & zero `"class"` attribute churn; catches async `<link>` swaps (`rel`, `media`, `disabled`, `href`)!
+    // Zero `characterData` & zero `"class"` attribute churn; catches async `<link>` swaps (`rel`, `media`, `disabled`, `href`) and lazy `<img src>`!
     docObserver.observe(document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["style", "rel", "media", "disabled", "href"]
+      attributeFilter: ["style", "rel", "media", "disabled", "href", "src"]
     });
   }
 
