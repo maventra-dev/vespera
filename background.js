@@ -1,99 +1,216 @@
-// background.js — Vespera Service Worker (Ultra-Low Memory LRU)
+// background.js — Vespera v4.0 Off-Thread Service Worker (Strict 6 MB Shared LRU)
 "use strict";
 
-const assetCache = new Map(); // url -> { text, bytes }
-const MAX_CACHE_ENTRIES = 45;
-const MAX_SINGLE_BYTES = 5_000_000;
-const MAX_TOTAL_CACHE_BYTES = 8_000_000; // Strict ~8 MB total RAM ceiling
-let totalCachedBytes = 0;
+importScripts("engine.js");
+const E = self.__VesperaEngine;
 
-function putCache(url, text) {
-  const bytes = text.length * 2;
-  if (bytes > MAX_SINGLE_BYTES || bytes > MAX_TOTAL_CACHE_BYTES) return;
+// Strict byte-bounded LRU cache shared across ALL open tabs
+// Stores ONLY compact compiled CSS diffs & tiny rewritten data URIs (never retains raw multi-MB CSS!)
+const lru = new Map();
+const MAX_ENTRIES = 160;
+const MAX_TOTAL_BYTES = 6_000_000;
+const MAX_SINGLE_CSS_RAW = 4_500_000;
+const MAX_SINGLE_SVG_RAW = 260_000;
+const MAX_SINGLE_IMG_RAW = 120_000;
+let totalBytes = 0;
 
-  if (assetCache.has(url)) {
-    totalCachedBytes -= assetCache.get(url).bytes;
-    assetCache.delete(url);
+// In-flight request deduplication (10 tabs loading same CDN CSS -> 1 fetch + 1 compile!)
+const inflight = new Map();
+
+function lruGet(key) {
+  const hit = lru.get(key);
+  if (hit === undefined) return undefined;
+  lru.delete(key);
+  lru.set(key, hit);
+  return hit.val;
+}
+
+function lruSet(key, val, bytes) {
+  if (bytes > 1_500_000 || bytes > MAX_TOTAL_BYTES) return;
+  const old = lru.get(key);
+  if (old) {
+    totalBytes -= old.bytes;
+    lru.delete(key);
   }
-
-  while (assetCache.size >= MAX_CACHE_ENTRIES || (totalCachedBytes + bytes > MAX_TOTAL_CACHE_BYTES && assetCache.size > 0)) {
-    const oldestKey = assetCache.keys().next().value;
-    const oldest = assetCache.get(oldestKey);
-    totalCachedBytes -= oldest ? oldest.bytes : 0;
-    assetCache.delete(oldestKey);
+  while (lru.size >= MAX_ENTRIES || (totalBytes + bytes > MAX_TOTAL_BYTES && lru.size > 0)) {
+    const oldestKey = lru.keys().next().value;
+    const oldest = lru.get(oldestKey);
+    totalBytes -= oldest ? oldest.bytes : 0;
+    lru.delete(oldestKey);
   }
+  lru.set(key, { val, bytes });
+  totalBytes += bytes;
+}
 
-  assetCache.set(url, { text, bytes });
-  totalCachedBytes += bytes;
+function dedupe(key, factory) {
+  const existing = inflight.get(key);
+  if (existing) return existing;
+  const p = factory().finally(() => inflight.delete(key));
+  inflight.set(key, p);
+  return p;
+}
+
+async function fetchResponse(url, accept, maxBytes) {
+  const headers = accept ? { Accept: accept } : undefined;
+  const attempt = async (credentials, cache) => {
+    const res = await fetch(url, { credentials, cache, headers });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const len = Number(res.headers.get("content-length") || 0);
+    if (len > maxBytes) throw new Error("TOO_LARGE");
+    return res;
+  };
+  try {
+    return await attempt("omit", "force-cache");
+  } catch (err) {
+    if (err && err.message === "TOO_LARGE") throw err;
+  }
+  return await attempt("include", "default");
+}
+
+function bufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(bin);
+}
+
+async function handleCompileCss(msg) {
+  const { url, settings, osPrefersDark, extVars, extRoles, varHash } = msg;
+  const tokens = E.computeTokens(settings);
+  const cacheKey = `css|${url}|${tokens.cacheKey}|${osPrefersDark ? 1 : 0}|${varHash || "0"}`;
+  const cached = lruGet(cacheKey);
+  if (cached) return { ok: true, ...cached };
+
+  return dedupe(cacheKey, async () => {
+    const res = await fetchResponse(url, "text/css,*/*;q=0.1", MAX_SINGLE_CSS_RAW);
+    const rawCss = await res.text();
+    if (!rawCss || rawCss.length * 2 > MAX_SINGLE_CSS_RAW) {
+      return { ok: false };
+    }
+    const compiled = E.compileCssText(rawCss, url, settings, Boolean(osPrefersDark), extVars || null, extRoles || null);
+    // Estimate memory bytes of compact result (rawCss is freed immediately after return!)
+    const bytes = (compiled.css.length * 2) + (compiled.usedVars.length * 40) + (compiled.svgUrls.length * 160) + 512;
+    lruSet(cacheKey, compiled, bytes);
+    return { ok: true, ...compiled };
+  });
+}
+
+async function handleRewriteSvg(msg) {
+  const { url, settings } = msg;
+  const tokens = E.computeTokens(settings);
+  const cacheKey = `svg|${url}|${tokens.fgHex}|${tokens.wellHex}`;
+  const cached = lruGet(cacheKey);
+  if (cached !== undefined) return { ok: true, dataUri: cached };
+
+  return dedupe(cacheKey, async () => {
+    const res = await fetchResponse(url, "image/svg+xml,text/xml,*/*;q=0.1", MAX_SINGLE_SVG_RAW);
+    const xml = await res.text();
+    if (!xml || xml.length * 2 > MAX_SINGLE_SVG_RAW) {
+      lruSet(cacheKey, null, 64);
+      return { ok: true, dataUri: null };
+    }
+    const dataUri = E.rewriteSvgXml(xml, tokens);
+    lruSet(cacheKey, dataUri, dataUri ? dataUri.length * 2 : 64);
+    return { ok: true, dataUri };
+  });
+}
+
+// Completely off-thread raster wordmark/icon rescue via createImageBitmap + OffscreenCanvas (0 ms tab lag!)
+async function handleRewriteImg(msg) {
+  const { url, settings } = msg;
+  const tokens = E.computeTokens(settings);
+  const cacheKey = `img|${url}|${tokens.fgHex}`;
+  const cached = lruGet(cacheKey);
+  if (cached !== undefined) return { ok: true, dataUri: cached };
+
+  return dedupe(cacheKey, async () => {
+    const res = await fetchResponse(url, "image/*,*/*;q=0.1", MAX_SINGLE_IMG_RAW);
+    const mime = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    const buf = await res.arrayBuffer();
+    if (!buf || buf.byteLength === 0 || buf.byteLength > MAX_SINGLE_IMG_RAW) {
+      lruSet(cacheKey, null, 64);
+      return { ok: true, dataUri: null };
+    }
+
+    // Extensionless SVG URL served as image/svg+xml
+    if (mime === "image/svg+xml" || /\.svg(?:$|[?#])/i.test(url)) {
+      const xml = new TextDecoder().decode(buf);
+      const dataUri = E.rewriteSvgXml(xml, tokens);
+      lruSet(cacheKey, dataUri, dataUri ? dataUri.length * 2 : 64);
+      return { ok: true, dataUri };
+    }
+
+    // Fast skip JPEG (cannot have alpha transparency -> never a cutout logo/icon!)
+    if (mime === "image/jpeg" || mime === "image/jpg") {
+      lruSet(cacheKey, null, 64);
+      return { ok: true, dataUri: null };
+    }
+
+    if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas !== "function") {
+      return { ok: false };
+    }
+
+    const blob = new Blob([buf], { type: mime || "image/png" });
+    let bmp;
+    try {
+      bmp = await createImageBitmap(blob);
+    } catch {
+      lruSet(cacheKey, null, 64);
+      return { ok: true, dataUri: null };
+    }
+
+    try {
+      const w = E.clamp(bmp.width, 10, 320);
+      const h = E.clamp(bmp.height, 10, 96);
+      // Skip large photos decoded from small img boxes
+      if (bmp.width > 900 || bmp.height > 400) {
+        lruSet(cacheKey, null, 64);
+        return { ok: true, dataUri: null };
+      }
+      const canvas = new OffscreenCanvas(w, h);
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(bmp, 0, 0, w, h);
+      const imgData = ctx.getImageData(0, 0, w, h);
+      const changed = E.rewriteCutoutRgbaPixels(imgData.data, w, h, tokens);
+      if (!changed) {
+        lruSet(cacheKey, null, 64);
+        return { ok: true, dataUri: null };
+      }
+      ctx.putImageData(imgData, 0, 0);
+      const outBlob = await canvas.convertToBlob({ type: "image/png" });
+      const outBuf = await outBlob.arrayBuffer();
+      const dataUri = `data:image/png;base64,${bufferToBase64(outBuf)}`;
+      lruSet(cacheKey, dataUri, dataUri.length * 2);
+      return { ok: true, dataUri };
+    } finally {
+      bmp.close();
+    }
+  });
 }
 
 function updateBadge(tabId, state) {
   if (!tabId) return;
   let text = "";
-  let color = "#2f81f7";
-
+  let color = "#3b82f6";
   if (!state || !state.active) {
     if (state && state.reason === "native_dark") {
       text = "OTO";
-      color = "#3b4354";
+      color = "#3b4252";
     } else if (state && (state.reason === "site_off" || state.reason === "global_off")) {
       text = "KAP";
-      color = "#4b5366";
+      color = "#4b5263";
     }
   }
-
   chrome.action.setBadgeText({ tabId, text }, () => void chrome.runtime.lastError);
   if (text) {
     chrome.action.setBadgeBackgroundColor({ tabId, color }, () => void chrome.runtime.lastError);
   }
 }
 
-async function fetchTextAsset(url, isSvg) {
-  const headers = {
-    Accept: isSvg ? "image/svg+xml,text/xml,*/*;q=0.1" : "text/css,*/*;q=0.1"
-  };
-  try {
-    const res = await fetch(url, { credentials: "omit", cache: "force-cache", headers });
-    if (res.ok) return await res.text();
-  } catch {
-    // Fallback with credentials for cookie-gated CDN assets
-  }
-  const retryRes = await fetch(url, { credentials: "include", cache: "default", headers });
-  if (!retryRes.ok) throw new Error("HTTP " + retryRes.status);
-  return await retryRes.text();
-}
-
-async function fetchBinaryAsDataUri(url, maxBytes) {
-  const tryFetch = async (creds, cacheMode) => {
-    const res = await fetch(url, { credentials: creds, cache: cacheMode });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const lenHdr = Number(res.headers.get("content-length") || 0);
-    if (lenHdr > maxBytes) throw new Error("TOO_LARGE");
-    const mimeRaw = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-    const buf = await res.arrayBuffer();
-    if (!buf || buf.byteLength === 0 || buf.byteLength > maxBytes) throw new Error("TOO_LARGE");
-    const mime = mimeRaw && mimeRaw.startsWith("image/")
-      ? mimeRaw
-      : (/\.svg(?:$|[?#])/i.test(url) ? "image/svg+xml" : /\.webp(?:$|[?#])/i.test(url) ? "image/webp" : "image/png");
-    const bytes = new Uint8Array(buf);
-    let bin = "";
-    for (let i = 0; i < bytes.length; i += 8192) {
-      bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
-    }
-    return `data:${mime};base64,${btoa(bin)}`;
-  };
-
-  try {
-    return await tryFetch("omit", "force-cache");
-  } catch (err) {
-    if (err && err.message === "TOO_LARGE") throw err;
-  }
-  return await tryFetch("include", "default");
-}
-
 chrome.commands.onCommand.addListener((command) => {
   if (command !== "toggle-site") return;
-
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const tab = tabs && tabs[0];
     if (!tab || !tab.id) return;
@@ -114,62 +231,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
-  if (msg.type === "FETCH_IMG" && typeof msg.url === "string") {
-    const url = msg.url;
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-      sendResponse({ ok: false });
-      return;
-    }
-    const cacheKey = `img|${url}`;
-    if (assetCache.has(cacheKey)) {
-      const hit = assetCache.get(cacheKey);
-      assetCache.delete(cacheKey);
-      assetCache.set(cacheKey, hit);
-      sendResponse({ ok: true, dataUri: hit.text });
-      return;
-    }
-    fetchBinaryAsDataUri(url, 115_000)
-      .then((dataUri) => {
-        putCache(cacheKey, dataUri);
-        sendResponse({ ok: true, dataUri });
-      })
-      .catch(() => {
-        sendResponse({ ok: false });
-      });
+  if (typeof msg.url !== "string" || !/^https?:\/\//i.test(msg.url)) return;
+
+  if (msg.type === "COMPILE_CSS") {
+    handleCompileCss(msg).then(sendResponse).catch(() => sendResponse({ ok: false }));
     return true;
   }
-
-  if ((msg.type === "FETCH_CSS" || msg.type === "FETCH_SVG") && typeof msg.url === "string") {
-    const url = msg.url;
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-      sendResponse({ ok: false });
-      return;
-    }
-
-    const isSvg = msg.type === "FETCH_SVG";
-    const maxBytes = isSvg ? 260_000 : MAX_SINGLE_BYTES;
-
-    if (assetCache.has(url)) {
-      const hit = assetCache.get(url);
-      assetCache.delete(url);
-      assetCache.set(url, hit);
-      sendResponse({ ok: true, css: hit.text, text: hit.text });
-      return;
-    }
-
-    fetchTextAsset(url, isSvg)
-      .then((text) => {
-        if (typeof text !== "string" || text.length * 2 > maxBytes) {
-          sendResponse({ ok: false });
-          return;
-        }
-        putCache(url, text);
-        sendResponse({ ok: true, css: text, text });
-      })
-      .catch(() => {
-        sendResponse({ ok: false });
-      });
-
+  if (msg.type === "REWRITE_SVG") {
+    handleRewriteSvg(msg).then(sendResponse).catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+  if (msg.type === "REWRITE_IMG") {
+    handleRewriteImg(msg).then(sendResponse).catch(() => sendResponse({ ok: false }));
     return true;
   }
 });

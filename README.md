@@ -4,70 +4,48 @@
 
 <br>
 
-[![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-2f81f7?style=flat-square&logo=googlechrome&logoColor=white)](https://github.com/maventra-dev/vespera)
+[![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-3b82f6?style=flat-square&logo=googlechrome&logoColor=white)](https://github.com/maventra-dev/vespera)
 [![Release](https://img.shields.io/github/v/release/maventra-dev/vespera?style=flat-square&color=38d39f&label=Release)](https://github.com/maventra-dev/vespera/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-7ab7ff?style=flat-square)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-82b4ff?style=flat-square)](LICENSE)
 [![Zero Telemetry](https://img.shields.io/badge/Privacy-Zero%20Telemetry-4ee1b0?style=flat-square)](#)
-[![Idle CPU: 0%](https://img.shields.io/badge/Scroll%20CPU-0%25-8b5cf6?style=flat-square)](#architecture)
+[![Scroll CPU: 0%](https://img.shields.io/badge/Scroll%20CPU-0%25-8b5cf6?style=flat-square)](#architecture)
 
-**Zero-lag, 100% ClearType-preserving dark mode extension for Chrome, Brave, Edge & Vivaldi.**  
-*Engineered for everyday browsing, articles, documentation, and complex web applications — without DOM polling or blurry CSS filters.*
+**Clean-sheet v4.0: off-thread OKLCH dark mode with 100% native ClearType sharpness, zero scroll stutter, and ultra-low RAM.**  
+*Built for Chrome, Brave, Edge & Vivaldi — zero legacy bloat, zero DOM `<style>` injection, zero forced layout recalculations.*
 
-[English](#why-vespera) &middot; [Türkçe](#türkçe-kılavuz) &middot; [Download Latest `.zip`](https://github.com/maventra-dev/vespera/releases/latest)
+[English](#whats-new-in-v40) &middot; [Türkçe](#türkçe-kılavuz) &middot; [Download Latest `.zip`](https://github.com/maventra-dev/vespera/releases/latest)
 
 </div>
 
 ---
 
-## Why Vespera?
+## What's New in v4.0
 
-Most dark mode solutions on Chromium browsers force an uncomfortable compromise:
+Rewritten completely from scratch for speed, perceptual color consistency, and tiny memory footprint:
 
-* **DOM-scanning extensions** attach continuous `MutationObserver` listeners across thousands of page elements, causing noticeable CPU spikes, battery drain, and scroll stutter on large pages.
-* **Root CSS `filter: invert(...)` extensions & `chrome://flags/#enable-force-dark`** promote `<html>` into a filtered raster layer — **disabling Windows ClearType sub-pixel font rendering** (making text look soft or blurry) or breaking page contrast.
-
-**Vespera** takes a cleaner approach: it rewrites **CSSOM stylesheet rules & semantic CSS variables once (~3–7 ms)** using `WeakMap` sheet caching, keeps **0% CPU usage during scrolling and interaction**, and avoids root CSS filters so **ClearType sub-pixel text stays 100% native and razor-sharp**.
-
-| Feature | **Vespera v3** | Dynamic DOM Scanners | Root `filter: invert` | Browser Force-Dark Flag |
-| :--- | :---: | :---: | :---: | :---: |
-| **Scroll & Interaction CPU** | **0%** (No DOM observer) | High (Continuous scan) | Low | 0% |
-| **Windows ClearType Sharpness** | **100% Native** | 100% Native | Blurry (Grayscale AA) | Native (Inconsistent contrast) |
-| **Live Sliders Without `filter:`** | **Yes (HSL / CSS Vars)** | Partial | No | No |
-| **Modern CSS (`oklch`, Variables, `@layer`, `@container`, `@import`)** | **Native Support** | Heavy | Washed Colors | Often Broken |
-| **Shadow DOM, `<iframe>`, CSS-in-JS & Inline Styles** | **Universal Guard** | Slow | Inverted Hues | Often Broken |
-| **Per-Site Toggle & Auto-Skip Dark** | **Yes (`Alt+Shift+D`)** | Yes | Yes | None (Global only) |
-
----
-
-## Key Features
-
-* **4 Rendering Modes:**
-  * **Natural Slate (`Doğal Koyu`):** Balanced `#13161c` charcoal surfaces, preserved visual hierarchy, accurate accent colors, and 100% ClearType font clarity.
-  * **OLED Pitch (`OLED Siyah`):** Deep `#090a0d` true-dark surfaces for OLED screens and low-light environments.
-  * **Static Palette (`Sade Palet`):** Instant static dark CSS for minimal pages and documentation.
-  * **GPU Invert (`GPU Filtre`):** Hardware-accelerated fallback for canvas-heavy or custom-rendered pages.
-* **ClearType-Safe Live Tuning:** Adjust **Surface Tone**, **Text Brightness**, and **Night Warmth** directly in HSL/CSS token space — never attaching a blurry `filter:` to `<html>`.
-* **Zero White Flash (`0 ms`):** Synchronous `sessionStorage` pre-paint cache at `document_start` prevents bright white flashes while navigating.
-* **Smart Dark Detection:** Automatically detects websites that already use a dark theme (`OTO` badge) and leaves their native design untouched.
-* **Bilingual UI (`EN` / `TR`):** Instant language switch inside the popup. Zero tracking, zero analytics, zero external dependencies.
+* **Off-Thread CSS, SVG & Logo Compilation (`background.js`):** Cross-origin stylesheets are lexed and compiled into compact diffs in the Service Worker thread (~2–5 ms) using a single-pass `O(N)` parser, cached in a strict **6 MB LRU shared across all tabs** (never retaining raw multi-MB CSS!).
+* **Perceptual Oklab / OKLCH Color Math (`engine.js`):** Replaces broken HSL curves with exact OKLCH lightness & chroma (zero `<canvas>` probe readbacks). Eliminates brown/teal off-white tinting, blue-shifted Tailwind `slate` text, muddy mid-tones, and milky white gradient fades. Supports `#hex`, `rgb`, `hsl`, `hwb`, `oklch`, `oklab`, `lab`, `lch`, `color(srgb|display-p3)`, `color-mix()`, `var()` alpha expressions, and all 148 CSS named colors.
+* **Modular `adoptedStyleSheets` (Zero DOM Pollution):** Injects per-sheet compact `CSSStyleSheet` instances via `document.adoptedStyleSheets` — zero `<style>` elements added to `<html>`, zero React/Next.js/Nuxt hydration warnings, and incremental updates when new sheets load.
+* **Usage-Graph CSS Variable Engine:** Automatically infers whether any `--custom-property` (even obfuscated names like `--x99` or bare RGB/HSL triplets) acts as `bg`, `fg`, `border`, or `conflict`, preserving scoped brand themes and buttons (`#ff6000`, `#5d3ebc`).
+* **Zero-Thrash Read → Write Viewport Safety Net:** Strict two-phase `3.8 ms`-budgeted subtree-pruned audit replaces full-DOM `IntersectionObserver` tracking. **0 forced synchronous style recalculations** and **0.00 ms CPU during active scrolling**.
+* **Off-Thread Transparent-Cutout Logo & Icon Rescue:** Uses `createImageBitmap` + `OffscreenCanvas` in the Service Worker to selectively lighten only dark neutral pixels inside transparent PNG/WebP wordmarks and icons while keeping brand colors, App Store badges, and product photos 100% untouched.
 
 ---
 
 ## Installation
 
-### Option A — From GitHub Releases (Recommended)
-1. Download **`vespera-v3.1.0-chrome-mv3.zip`** (or latest) from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it to a folder.
-2. Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`).
-3. Enable **Developer mode** in the top-right corner.
-4. Click **Load unpacked** and select the extracted folder.
+### Option A — From GitHub Releases
+1. Download **`vespera-v4.0.0-chrome-mv3.zip`** from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it.
+2. Open `chrome://extensions` (`brave://extensions` / `edge://extensions`).
+3. Enable **Developer mode** and click **Load unpacked**.
 
 ### Option B — Clone via Git
 ```bash
 git clone https://github.com/maventra-dev/vespera.git
 ```
-Load the `vespera` directory via `chrome://extensions` &rarr; **Load unpacked**.
+Load the cloned directory via `chrome://extensions` &rarr; **Load unpacked**.
 
-> **Keyboard Shortcut:** Press **`Alt + Shift + D`** on any tab to toggle Vespera for that website instantly.
+> **Shortcut:** Press **`Alt + Shift + D`** on any tab to toggle Vespera instantly.
 
 ---
 
@@ -75,13 +53,14 @@ Load the `vespera` directory via `chrome://extensions` &rarr; **Load unpacked**.
 
 ```text
 vespera/
-├── manifest.json     # Manifest V3 (storage + activeTab, zero telemetry)
-├── content.js        # Pre-paint cache + O(1) WeakMap CSSOM & color engine
-├── background.js     # Cross-origin CSS cache + shortcut & badge service worker
+├── manifest.json     # Manifest V3 (v4.0.0, storage + activeTab, zero telemetry)
+├── engine.js         # Shared pure-JS OKLCH color math + O(N) CSS diff compiler + SVG/RGBA rewriter
+├── background.js     # Off-thread Service Worker (6 MB shared LRU, CSS/SVG/OffscreenCanvas pipelines)
+├── content.js        # Modular adoptedStyleSheets manager + strict Read->Write viewport guard
 ├── popup.html        # Bilingual (TR/EN) control panel
-├── popup.css         # Lightweight native dark UI
+├── popup.css         # OKLCH matte slate UI
 ├── popup.js          # Per-site & global configuration sync
-└── icons/            # 16px, 48px, 128px extension icons
+└── icons/            # 16px, 48px, 128px icons
 ```
 
 ---
@@ -90,19 +69,14 @@ vespera/
 
 ## Türkçe Kılavuz
 
-**Vespera**, günlük internet kullanımında klasik karanlık mod eklentilerinin neden olduğu **sayfa kasma (yüksek CPU kullanımı)** ve **yazı bulanıklaşması (ClearType kaybı)** sorunlarını çözmek için geliştirilmiş, hafif ve açık kaynaklı bir Chromium (Chrome, Brave, Edge, Vivaldi) eklentisidir.
+**Vespera v4.0**, önceki sürümlerin tüm yama yükünden arındırılarak **sıfırdan** yazılmış; sayfaları yavaşlatmayan, kaydırma sırasında kasmayan, düşük RAM tüketen ve Windows ClearType yazı netliğini %100 koruyan karanlık mod eklentisidir.
 
 ### Öne Çıkanlar
-* **Sıfır Kasma (`0%` Kaydırma CPU'su):** Sayfadaki DOM elemanlarını `MutationObserver` ile sürekli izlemez; yalnızca sayfanın CSS kurallarını açılışta tek seferde (~3–7 ms) dönüştürür ve `WeakMap` önbelleğinde saklar.
-* **%100 Windows ClearType Yazı Netliği:** `<html>` köküne CSS `filter:` uygulamadığı için yazılar bulanıklaşmaz. **Zemin Tonu**, **Yazı Parlaklığı** ve **Gece Sıcaklığı** ayarları doğrudan renk matematiği üzerinden çalışır.
-* **4 Karartma Modu:** **Doğal Koyu** (Antrasit), **OLED Siyah** (Tam Siyah), **Sade Palet** (Statik CSS) ve **GPU Filtre** (Yedek Mod).
-* **Otomatik Koyu Tema Algılama:** Kendi karanlık temasına sahip siteleri otomatik algılayıp atlar (`OTO` rozeti), tasarımı bozmaz ve kaynak tüketmez.
-* **Hızlı Kısayol:** Herhangi bir sitede **`Alt + Shift + D`** kısayoluyla anında açıp kapatabilirsiniz.
-
-### Kurulum
-1. [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) sayfasından **`vespera-v3.1.0-chrome-mv3.zip`** arşivini indirip bir klasöre çıkarın (veya `git clone` ile indirin).
-2. Tarayıcıda `chrome://extensions` sayfasını açın ve sağ üstten **Geliştirici modu**nu etkinleştirin.
-3. Sol üstten **Paketsiz öğe yükle (Load unpacked)** butonuna tıklayıp klasörü seçin.
+* **Arka Planda (Off-Thread) Derleme:** Harici CSS dosyaları, SVG ikonlar ve şeffaf PNG/WebP logolar sekme ana iş parçacığını kilitlemeden Service Worker içinde derlenir ve **tüm sekmeler arasında paylaşılan 6 MB LRU önbellekte** saklanır.
+* **Gerçek OKLCH Renk Matematiği:** Tüm sitelerde tek tip, göz yormayan mat antrasit zeminler (`#1a1d22`), ayrışan kart katmanları (`#272b32`) ve halelenme yapmayan yumuşak metinler (`#cbd0d8`) üretir; marka renklerini ve ürün fotoğraflarını bozmaz.
+* **Sıfır Kaydırma Kasması:** `15.000` düğümlü `IntersectionObserver` yerine alt-ağaç budamalı, iki fazlı (`Oku → Yaz`) ve kare başına en fazla `3.8 ms` bütçeli denetim kullanır; aktif kaydırmada **0 ms** işlemci harcar.
+* **DOM Kirliliği Yok (`adoptedStyleSheets`):** Sayfaya `<style>` etiketi eklemediği için React/Next.js/Nuxt hydration çakışması yapmaz ve yalnızca değişen stil dosyasını günceller.
+* **Hızlı Kısayol:** **`Alt + Shift + D`** ile istediğiniz sitede anında açıp kapatabilirsiniz.
 
 ---
 

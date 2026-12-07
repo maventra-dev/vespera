@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Vespera — Zero-Lag Dark Mode",
   "short_name": "Vespera",
-  "version": "3.1.0",
-  "description": "Ultra-low RAM, eye-comfortable, 100% ClearType-sharp universal dark mode for Chrome, Brave, Edge & Vivaldi.",
+  "version": "4.0.0",
+  "description": "Zero-lag, off-thread OKLCH dark mode with 100% native ClearType sharpness and ultra-low RAM.",
   "permissions": [
     "storage",
     "activeTab"
@@ -36,6 +36,7 @@
         "https://*/*"
       ],
       "js": [
+        "engine.js",
         "content.js"
       ],
       "run_at": "document_start",

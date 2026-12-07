@@ -1,4 +1,4 @@
-<!-- popup.html — Vespera Control Panel -->
+<!-- popup.html — Vespera v4.0 Control Panel -->
 <!DOCTYPE html>
 <html lang="tr">
 <head>
@@ -13,8 +13,8 @@
       <div class="brand">
         <span class="brand-dot" id="statusDot"></span>
         <div>
-          <h1>Vespera <span class="ver">v3.1</span></h1>
-          <div class="subtitle" id="subTitle">Göz Dostu &middot; %100 ClearType</div>
+          <h1>Vespera <span class="ver">v4.0</span></h1>
+          <div class="subtitle" id="subTitle">OKLCH &middot; %100 ClearType</div>
         </div>
       </div>
       <div class="header-right">
@@ -44,11 +44,11 @@
       <div class="mode-grid">
         <button class="mode-btn" data-mode="smart">
           <span class="mode-title" id="mSmartTitle">Doğal Koyu</span>
-          <span class="mode-desc" id="mSmartDesc">Yumuşak mat &middot; Göz dostu</span>
+          <span class="mode-desc" id="mSmartDesc">OKLCH mat &middot; Göz dostu</span>
         </button>
         <button class="mode-btn" data-mode="oled">
           <span class="mode-title" id="mOledTitle">OLED Siyah</span>
-          <span class="mode-desc" id="mOledDesc">Derin zemin &middot; Yumuşak kart</span>
+          <span class="mode-desc" id="mOledDesc">Derin zemin &middot; Katmanlı kart</span>
         </button>
         <button class="mode-btn" data-mode="palette">
           <span class="mode-title" id="mPaletteTitle">Sade Palet</span>
@@ -64,61 +64,60 @@
     <section class="panel sliders" id="slidersPanel">
       <div class="slider-row">
         <div class="slider-head">
-          <label for="bgToneRange" id="bgToneLabel">Zemin Tonu (Koyu &harr; Açık)</label>
+          <label for="bgToneRange" id="bgToneLabel">Zemin Tonu</label>
           <span id="bgToneVal">0</span>
         </div>
         <input type="range" id="bgToneRange" min="-15" max="15" step="1" value="0">
       </div>
-
       <div class="slider-row">
         <div class="slider-head">
-          <label for="fgToneRange" id="fgToneLabel">Yazı Yumuşaklığı / Parlaklık</label>
-          <span id="fgToneVal">79%</span>
+          <label for="fgToneRange" id="fgToneLabel">Yazı Parlaklığı</label>
+          <span id="fgToneVal">82%</span>
         </div>
-        <input type="range" id="fgToneRange" min="70" max="94" step="1" value="79">
+        <input type="range" id="fgToneRange" min="70" max="94" step="1" value="82">
       </div>
-
       <div class="slider-row">
         <div class="slider-head">
-          <label for="warmthRange" id="warmthLabel">Sıcaklık (Mavi Işık Kalkanı)</label>
-          <span id="warmthVal">5%</span>
+          <label for="warmthRange" id="warmthLabel">Sıcaklık (Mavi Işık)</label>
+          <span id="warmthVal">6%</span>
         </div>
-        <input type="range" id="warmthRange" min="0" max="35" step="1" value="5">
+        <input type="range" id="warmthRange" min="0" max="35" step="1" value="6">
       </div>
     </section>
 
     <section class="panel toggles">
       <label class="check-row" id="dimImagesRow">
-        <span id="dimImagesLabel">Parlak ürün/sayfa görsellerini yumuşat</span>
-        <input type="checkbox" id="dimImagesCheck">
+        <span id="dimImagesLabel">Parlak görselleri yumuşat</span>
+        <input type="checkbox" id="dimImagesCheck" checked>
       </label>
       <label class="check-row" id="crispFontsRow">
-        <span id="crispFontsLabel">İnce harf yumuşatma (2K/4K ekranlar)</span>
+        <span id="crispFontsLabel">İnce font yumuşatma (2K/4K)</span>
         <input type="checkbox" id="crispFontsCheck">
       </label>
-      <label class="check-row" id="protectMediaRow">
+      <label class="check-row" id="protectMediaRow" hidden>
         <span id="protectMediaLabel">Görsel ve videoları koru (Filtre)</span>
-        <input type="checkbox" id="protectMediaCheck">
+        <input type="checkbox" id="protectMediaCheck" checked>
       </label>
-      <label class="check-row" id="protectCanvasRow">
+      <label class="check-row" id="protectCanvasRow" hidden>
         <span id="protectCanvasLabel">Canvas ters çevirmeyi kapat (Filtre)</span>
         <input type="checkbox" id="protectCanvasCheck">
       </label>
       <label class="check-row">
         <span id="autoSkipLabel">Zaten koyu siteleri otomatik atla</span>
-        <input type="checkbox" id="autoSkipDarkCheck">
+        <input type="checkbox" id="autoSkipDarkCheck" checked>
       </label>
       <label class="check-row">
-        <span id="whitelistLabel">Sadece seçtiğim sitelerde çalış</span>
+        <span id="whitelistLabel">Sadece seçili sitelerde çalış</span>
         <input type="checkbox" id="whitelistModeCheck">
       </label>
     </section>
 
     <footer class="footer">
-      <span class="shortcut"><span id="shortcutLabel">Kısayol:</span> <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd></span>
+      <div class="shortcut"><span id="shortcutLabel">Kısayol:</span> <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd></div>
       <button class="btn-ghost" id="resetBtn">Sıfırla</button>
     </footer>
   </div>
+  <script src="engine.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
