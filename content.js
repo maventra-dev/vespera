@@ -1,4 +1,4 @@
-// content.js — Vespera v2.3 Ultra-Low-RAM & Eye-Comfort Universal Engine
+// content.js — Vespera v3.0 Universal Zero-Guesswork Dark Engine
 (() => {
   "use strict";
 
@@ -102,17 +102,25 @@
   const svgPendingUrls = new Set();
   const pendingCssSvgRules = new Map();    // `${sel}\x1f${prop}` -> { sel, prop, svgUrl, imp }
 
-  // Lightweight inline [style] / [bgcolor] + IntersectionObserver viewport-only safety net (0 offscreen DOM walks!)
+  // Lightweight inline [style] / [bgcolor] + Tag-Agnostic IntersectionObserver safety net (0 offscreen DOM walks!)
   const guardEntries = new Map();
   let guardSeq = 0;
   let lastGuardPaletteKey = "";
   let viewportObserver = null;
-  const VIEWPORT_CANDIDATE_SEL = "div, section, article, main, aside, header, footer, nav, ul, ol, li, table, thead, tbody, tr, td, th, form, fieldset, dialog, details, summary, blockquote, button, a, h1, h2, h3, h4, h5, h6, p, label, figcaption";
+  let interactionTimer = null;
+  let cutoutProbeCanvas = null;
+  let cutoutProbeCtx = null;
+  const NON_VISUAL_TAGS = new Set([
+    "SCRIPT", "STYLE", "LINK", "META", "HEAD", "TITLE", "BASE", "NOSCRIPT", "TEMPLATE",
+    "IMG", "VIDEO", "AUDIO", "PICTURE", "SOURCE", "TRACK", "CANVAS", "IFRAME", "OBJECT",
+    "EMBED", "MAP", "AREA", "BR", "WBR", "PARAM"
+  ]);
   const FORM_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "BUTTON", "TD", "TH"]);
 
   const observedShadows = new WeakSet();
   let trackedShadowRefs = [];
   let latestVarMap = new Map();
+  let latestVarRoles = new Map(); // `--var` -> "bg" | "fg" | "border" | "conflict" (inferred from actual CSS usage!)
   let probeCtx = null;
 
   // Base CSS — Zero `filter:` on <html> in smart / oled / palette modes -> 100% ClearType!
@@ -170,14 +178,18 @@ html[data-zld="palette"] ::placeholder {
 }
 
 /* Soft anti-glare photo dimming (only bitmap <img>, 0 filter on text -> 100% ClearType!) */
-html[data-zld="smart"][data-zld-dim="1"] img:not([src$=".svg" i]):not([src*=".svg?" i]):not([src^="data:image/svg" i]),
-html[data-zld="oled"][data-zld-dim="1"] img:not([src$=".svg" i]):not([src*=".svg?" i]):not([src^="data:image/svg" i]) {
+html[data-zld="smart"][data-zld-dim="1"] img:not([src$=".svg" i]):not([src*=".svg?" i]):not([src^="data:image/svg" i]):not([data-zld-icoinv]),
+html[data-zld="oled"][data-zld-dim="1"] img:not([src$=".svg" i]):not([src*=".svg?" i]):not([src^="data:image/svg" i]):not([data-zld-icoinv]) {
   filter: brightness(0.85) contrast(1.01);
   transition: filter 0.18s ease;
 }
-html[data-zld="smart"][data-zld-dim="1"] :is(img:hover, a:hover img),
-html[data-zld="oled"][data-zld-dim="1"] :is(img:hover, a:hover img) {
+html[data-zld="smart"][data-zld-dim="1"] :is(img:hover, a:hover img):not([data-zld-icoinv]),
+html[data-zld="oled"][data-zld-dim="1"] :is(img:hover, a:hover img):not([data-zld-icoinv]) {
   filter: brightness(0.97) contrast(1.01);
+}
+html[data-zld="smart"] img[data-zld-icoinv="1"],
+html[data-zld="oled"] img[data-zld-icoinv="1"] {
+  filter: invert(0.83) hue-rotate(180deg) !important;
 }
 
 /* Universal Pure-CSS SVG & <svg><use href="#sprite"> Icon Rescue (0 JS / 0 RAM!) */
@@ -721,7 +733,8 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       let newH = h;
       let newS = s;
       let newL;
-      if (chroma < 0.10) {
+      // Treat neutral charcoals AND cool grays (`text-gray-700`, `text-slate-600..900` up to 40 RGB spread) as neutral ink!
+      if (chroma < 0.16) {
         newH = tokens.fgHue;
         newS = tokens.fgSat;
         newL = tokens.fgTop - Math.sqrt(clamp(lum / 0.40, 0, 1)) * 0.22;
@@ -978,7 +991,41 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return Boolean(sel && CANVAS_SEL_RE.test(sel));
   }
 
-  function collectVarsFromRules(ruleList, rootVars, scopedVars, sheetHref) {
+  const VAR_REF_EXTRACT_RE = /var\(\s*(--[a-zA-Z0-9_-]+)/g;
+
+  function recordVarRole(usageMap, varName, role) {
+    if (!varName || /^--tw-(?:bg|text|border|ring|shadow|divide)-opacity$/i.test(varName)) return;
+    const prev = usageMap.get(varName);
+    if (!prev) {
+      usageMap.set(varName, role);
+    } else if (prev !== role && prev !== "conflict") {
+      // Compatible bg roles (`bg` + `bg-canvas`) stay `"bg"`, otherwise mark `"conflict"` (e.g. `--white` used in both bg and fg!)
+      if ((prev === "bg" || prev === "bg-canvas") && (role === "bg" || role === "bg-canvas")) {
+        usageMap.set(varName, "bg");
+      } else {
+        usageMap.set(varName, "conflict");
+      }
+    }
+  }
+
+  function scanValForVarRoles(rawVal, role, usageMap) {
+    if (!rawVal || !rawVal.includes("var(--")) return;
+    VAR_REF_EXTRACT_RE.lastIndex = 0;
+    let m;
+    while ((m = VAR_REF_EXTRACT_RE.exec(rawVal)) !== null) {
+      recordVarRole(usageMap, m[1], role);
+    }
+  }
+
+  function styleHasMask(style) {
+    if (!style) return false;
+    const m1 = style.getPropertyValue("-webkit-mask-image") || style.getPropertyValue("mask-image");
+    if (m1 && m1.trim() !== "none") return true;
+    const m2 = style.getPropertyValue("-webkit-mask") || style.getPropertyValue("mask");
+    return Boolean(m2 && m2.trim() !== "none");
+  }
+
+  function collectVarsFromRules(ruleList, rootVars, scopedVars, sheetHref, usageMap = null) {
     if (!ruleList) return;
     for (let i = 0; i < ruleList.length; i++) {
       const rule = ruleList[i];
@@ -988,6 +1035,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         const targetMap = isRootLikeSelector(sel) ? rootVars : scopedVars;
         const style = rule.style;
         if (style) {
+          const masked = usageMap ? styleHasMask(style) : false;
           for (let j = 0; j < style.length; j++) {
             const prop = style[j];
             if (prop.startsWith("--") && !prop.startsWith("--zld-")) {
@@ -995,17 +1043,34 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
               if (val && (targetMap === rootVars || !targetMap.has(prop))) {
                 targetMap.set(prop, val);
               }
+            } else if (usageMap) {
+              const v = style.getPropertyValue(prop);
+              if (v && v.includes("var(--")) {
+                if (prop === "background-color" || prop === "background-image") {
+                  scanValForVarRoles(v, masked ? "fg" : "bg", usageMap);
+                } else if (prop === "color" || prop === "fill" || prop === "stroke" || prop === "-webkit-text-fill-color") {
+                  scanValForVarRoles(v, "fg", usageMap);
+                } else if (BORDER_COLOR_LONGHANDS.has(prop)) {
+                  scanValForVarRoles(v, "border", usageMap);
+                }
+              }
             }
+          }
+          if (usageMap) {
+            const bgSh = style.getPropertyValue("background");
+            if (bgSh && bgSh.includes("var(--")) scanValForVarRoles(bgSh, masked ? "fg" : "bg", usageMap);
+            const bdSh = style.getPropertyValue("border") || style.getPropertyValue("border-color");
+            if (bdSh && bdSh.includes("var(--")) scanValForVarRoles(bdSh, "border", usageMap);
           }
         }
         if (rule.cssRules && rule.cssRules.length > 0) {
-          collectVarsFromRules(rule.cssRules, rootVars, scopedVars, sheetHref);
+          collectVarsFromRules(rule.cssRules, rootVars, scopedVars, sheetHref, usageMap);
         }
       } else if (rule.type === 3) {
         const impUrl = resolveUrlSafe(rule.href || rule.styleSheet?.href, sheetHref);
         try {
           if (rule.styleSheet && rule.styleSheet.cssRules) {
-            collectVarsFromRules(rule.styleSheet.cssRules, rootVars, scopedVars, impUrl || sheetHref);
+            collectVarsFromRules(rule.styleSheet.cssRules, rootVars, scopedVars, impUrl || sheetHref, usageMap);
             continue;
           }
         } catch {
@@ -1016,6 +1081,9 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
           if (cached) {
             for (const [k, v] of cached.scopedVars) if (!scopedVars.has(k)) scopedVars.set(k, v);
             for (const [k, v] of cached.rootVars) rootVars.set(k, v);
+            if (usageMap && cached.varUsage) {
+              for (const [k, role] of cached.varUsage) recordVarRole(usageMap, k, role);
+            }
           } else {
             requestRemoteCss(impUrl);
           }
@@ -1025,7 +1093,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
           const cond = rule.conditionText || rule.media?.mediaText || "";
           if (/\bprint\b/i.test(cond) || /prefers-color-scheme\s*:\s*dark/i.test(cond)) continue;
         }
-        collectVarsFromRules(rule.cssRules, rootVars, scopedVars, sheetHref);
+        collectVarsFromRules(rule.cssRules, rootVars, scopedVars, sheetHref, usageMap);
       }
     }
   }
@@ -1270,11 +1338,20 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
   // Precision switch-knob rule: ONLY actual switch/toggle/slider thumbs (never `+` square buttons!)
   const SWITCH_KNOB_SEL_RE = /(?:switch|toggle|slider)[-\w]*(?:::?before|::?after|\s+\.[-\w]*(?:knob|thumb|dot|circle|handle))|\.[-\w]*(?:switch|toggle)[-\w]*(?:knob|thumb|handle)\b/i;
 
+  function resolveVarRole(prop) {
+    const inferred = latestVarRoles.get(prop);
+    if (inferred === "conflict") return null;
+    if (inferred) return inferred;
+    return classifySemanticVar(prop);
+  }
+
   function rewriteStyleDeclaration(style, selectorText, varMap, tokens, sheetHref) {
     const outDecls = [];
     const isRoot = isRootLikeSelector(selectorText);
     const isHtmlOrRoot = /^\s*(?::root|html)\s*$/i.test(selectorText || "");
-    const bgRole = isCanvasSelector(selectorText) ? "bg-canvas" : "bg";
+    // CSS mask icons (`-webkit-mask-image` / `mask-image`) use `background-color` as FOREGROUND ink!
+    const hasMaskIcon = styleHasMask(style);
+    const bgRole = hasMaskIcon ? "fg" : (isCanvasSelector(selectorText) ? "bg-canvas" : "bg");
 
     const isSwitchKnobRule = Boolean(
       selectorText &&
@@ -1312,7 +1389,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
       if (prop.startsWith("--")) {
         if (!prop.startsWith("--zld-")) {
-          const semRole = classifySemanticVar(prop);
+          const semRole = resolveVarRole(prop);
           if (semRole) {
             const resolved = resolveCssVars(rawVal, varMap, localVars);
             const next = transformSemanticVarValue(resolved, semRole, tokens);
@@ -1559,10 +1636,11 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
     const rootVars = new Map();
     const scopedVars = new Map();
+    const varUsage = new Map();
     try {
       const tempSheet = new CSSStyleSheet();
       tempSheet.replaceSync(strippedCss);
-      collectVarsFromRules(tempSheet.cssRules, rootVars, scopedVars, href);
+      collectVarsFromRules(tempSheet.cssRules, rootVars, scopedVars, href, varUsage);
       // tempSheet is NOT stored -> Blink frees C++ StyleSheetContents immediately!
     } catch {
       // Ignore unparseable CSS
@@ -1572,7 +1650,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       const oldest = remoteSheetData.keys().next().value;
       remoteSheetData.delete(oldest);
     }
-    remoteSheetData.set(href, { rootVars, scopedVars, deps, varSig: "", css: "" });
+    remoteSheetData.set(href, { rootVars, scopedVars, varUsage, deps, varSig: "", css: "" });
     remoteRawTemp.set(href, strippedCss);
   }
 
@@ -1732,15 +1810,20 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
     const rootVars = new Map();
     const scopedVars = new Map();
+    const usageRoles = new Map();
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (it.kind === "local") {
-        collectVarsFromRules(it.sheet.cssRules, rootVars, scopedVars, it.sheet.href || location.href);
+        collectVarsFromRules(it.sheet.cssRules, rootVars, scopedVars, it.sheet.href || location.href, usageRoles);
       } else {
         for (const [k, v] of it.meta.scopedVars) if (!scopedVars.has(k)) scopedVars.set(k, v);
         for (const [k, v] of it.meta.rootVars) rootVars.set(k, v);
+        if (it.meta.varUsage) {
+          for (const [k, role] of it.meta.varUsage) recordVarRole(usageRoles, k, role);
+        }
       }
     }
+    latestVarRoles = usageRoles;
     collectInlineRootVars(document.documentElement, rootVars);
     if (document.body) {
       collectInlineRootVars(document.body, rootVars);
@@ -1838,19 +1921,30 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     collectCandidateItems(shadowRoot, items, new Set());
     const sRootVars = new Map(latestVarMap);
     const sScopedVars = new Map();
+    const sUsageRoles = new Map(latestVarRoles);
     for (const it of items) {
       if (it.kind === "local") {
-        collectVarsFromRules(it.sheet.cssRules, sRootVars, sScopedVars, it.sheet.href || location.href);
+        collectVarsFromRules(it.sheet.cssRules, sRootVars, sScopedVars, it.sheet.href || location.href, sUsageRoles);
       }
     }
     const merged = new Map(sScopedVars);
     for (const [k, v] of sRootVars) merged.set(k, v);
 
-    const out = [`:host { color-scheme: dark; color: ${tokens.fgPrimary}; }`];
-    for (const it of items) {
-      if (it.kind === "local" && it.sheet.cssRules.length > 0) {
-        rewriteRuleList(it.sheet.cssRules, merged, tokens, osPrefersDark, it.sheet.href || location.href, out);
+    const out = [
+      `:host { color-scheme: dark; color: ${tokens.fgPrimary}; }`,
+      `:where(svg:not([fill])) { fill: currentColor; }`,
+      `img[data-zld-icoinv="1"] { filter: invert(0.83) hue-rotate(180deg) !important; }`
+    ];
+    const prevRoles = latestVarRoles;
+    latestVarRoles = sUsageRoles;
+    try {
+      for (const it of items) {
+        if (it.kind === "local" && it.sheet.cssRules.length > 0) {
+          rewriteRuleList(it.sheet.cssRules, merged, tokens, osPrefersDark, it.sheet.href || location.href, out);
+        }
       }
+    } finally {
+      latestVarRoles = prevRoles;
     }
 
     let styleEl = shadowRoot.querySelector("style[data-zld-shadow]");
@@ -1861,6 +1955,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     }
     const css = out.join("\n");
     if (styleEl.textContent !== css) styleEl.textContent = css;
+    syncShadowGuardStyle(shadowRoot, tokens);
     scanInlineAndSvgAssets(shadowRoot, tokens);
   }
 
@@ -1879,13 +1974,13 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
   const INLINE_COLOR_HINT_RE = /color|background|border|shadow|fill|stroke/i;
 
-  function getOrCreateGuardId(rawBg, rawBgRole, rawBgImg, rawFg, rawBd) {
-    const sig = `${rawBg || ""}\x1f${rawBgRole || "bg"}\x1f${rawBgImg || ""}\x1f${rawFg || ""}\x1f${rawBd || ""}`;
+  function getOrCreateGuardId(rawBg, rawBgRole, rawBgImg, rawFg, rawBd, isPseudo = false) {
+    const sig = `${rawBg || ""}\x1f${rawBgRole || "bg"}\x1f${rawBgImg || ""}\x1f${rawFg || ""}\x1f${rawBd || ""}\x1f${isPseudo ? 1 : 0}`;
     let entry = guardEntries.get(sig);
     if (!entry) {
-      if (guardEntries.size > 250) return "";
+      if (guardEntries.size > 300) return "";
       guardSeq += 1;
-      entry = { id: `g${guardSeq}`, rawBg, rawBgRole: rawBgRole || "bg", rawBgImg, rawFg, rawBd };
+      entry = { id: `g${guardSeq}`, rawBg, rawBgRole: rawBgRole || "bg", rawBgImg, rawFg, rawBd, isPseudo };
       guardEntries.set(sig, entry);
       if (smartEngineActive) {
         renderGuardStyle(computePaletteTokens(currentEffective));
@@ -1894,11 +1989,9 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return entry.id;
   }
 
-  function renderGuardStyle(tokens) {
-    lastGuardPaletteKey = tokens.cacheKey;
-    if (guardEntries.size === 0) return;
-
-    const rules = [];
+  function buildGuardRules(tokens) {
+    const lightRules = [];
+    const shadowRules = [];
     for (const entry of guardEntries.values()) {
       const decls = [];
       if (entry.rawBg) {
@@ -1918,15 +2011,48 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (nextBd) decls.push(`border-color: ${nextBd} !important`);
       }
       if (decls.length > 0) {
-        rules.push(`html[data-zld="smart"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]), html[data-zld="oled"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]) { ${decls.join("; ")}; }`);
+        const dStr = decls.join("; ");
+        lightRules.push(`html[data-zld="smart"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]), html[data-zld="oled"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]) { ${dStr}; }`);
+        shadowRules.push(`:is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]) { ${dStr}; }`);
+        if (entry.isPseudo) {
+          lightRules.push(`html[data-zld="smart"] [data-zld-fbb="${entry.id}"]::before, html[data-zld="oled"] [data-zld-fbb="${entry.id}"]::before, html[data-zld="smart"] [data-zld-fba="${entry.id}"]::after, html[data-zld="oled"] [data-zld-fba="${entry.id}"]::after { ${dStr}; }`);
+          shadowRules.push(`[data-zld-fbb="${entry.id}"]::before, [data-zld-fba="${entry.id}"]::after { ${dStr}; }`);
+        }
       }
     }
+    return { lightText: lightRules.join("\n"), shadowText: shadowRules.join("\n") };
+  }
 
+  function syncShadowGuardStyle(shadowRoot, tokens, prebuiltShadowText) {
+    if (!shadowRoot || guardEntries.size === 0) return;
+    const text = prebuiltShadowText !== undefined ? prebuiltShadowText : buildGuardRules(tokens).shadowText;
+    if (!text) return;
+    let gEl = shadowRoot.querySelector("style[data-zld-shadow-guard]");
+    if (!gEl) {
+      gEl = document.createElement("style");
+      gEl.setAttribute("data-zld-shadow-guard", "1");
+      shadowRoot.appendChild(gEl);
+    }
+    if (gEl.textContent !== text) gEl.textContent = text;
+  }
+
+  function renderGuardStyle(tokens) {
+    lastGuardPaletteKey = tokens.cacheKey;
+    if (guardEntries.size === 0) return;
+
+    const { lightText, shadowText } = buildGuardRules(tokens);
     const guardEl = ensureTrailingRootStyle(GUARD_STYLE_ID);
     if (guardEl) {
-      const nextText = rules.join("\n");
-      if (guardEl.textContent !== nextText) guardEl.textContent = nextText;
+      if (guardEl.textContent !== lightText) guardEl.textContent = lightText;
       syncStyleOrder();
+    }
+    if (trackedShadowRefs.length > 0 && shadowText) {
+      for (let i = 0; i < trackedShadowRefs.length; i++) {
+        const sr = trackedShadowRefs[i].deref();
+        if (sr && sr.host && sr.host.isConnected) {
+          syncShadowGuardStyle(sr, tokens, shadowText);
+        }
+      }
     }
   }
 
@@ -2008,11 +2134,168 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return false;
   }
 
-  // Viewport-Only IntersectionObserver Safety Net:
-  // - 0 offscreen elements touched (saves 100% of offscreen Blink C++ ComputedStyle RAM!)
-  // - 0 forced reflows (uses compositor's free `entry.boundingClientRect`!)
-  // - Immediately calls `unobserve(el)` once visible & verified -> 0 retained references!
-  // - Mathematically guarantees no white box or dark-on-dark text can survive even if CDN 403s or exotic CSS is used!
+  // Rescue small (12..38px) transparent-cutout dark monochrome raster PNG/WebP UI icons (never touches photos!)
+  function inspectSmallCutoutRasterIcon(img) {
+    if (!img || img.hasAttribute("data-zld-icoinv") || img.hasAttribute("data-zld-orig-src")) return;
+    const src = img.getAttribute("src") || "";
+    if (!src || /\.svg(?:$|[?#])/i.test(src) || /^data:image\/svg/i.test(src)) return;
+
+    const tryProbe = () => {
+      if (!smartEngineActive || !img.isConnected || !img.complete || img.naturalWidth <= 0) return;
+      const rect = img.getBoundingClientRect();
+      if (rect.width < 12 || rect.width > 38 || rect.height < 12 || rect.height > 38) return;
+      const bgLum = findEffectiveOpaqueBgLuminance(img.parentElement);
+      if (bgLum !== null && bgLum >= 0.25) return;
+
+      try {
+        if (!cutoutProbeCanvas) {
+          cutoutProbeCanvas = document.createElement("canvas");
+          cutoutProbeCanvas.width = 16;
+          cutoutProbeCanvas.height = 16;
+          cutoutProbeCtx = cutoutProbeCanvas.getContext("2d", { willReadFrequently: true });
+        }
+        cutoutProbeCtx.clearRect(0, 0, 16, 16);
+        cutoutProbeCtx.drawImage(img, 0, 0, 16, 16);
+        const d = cutoutProbeCtx.getImageData(0, 0, 16, 16).data;
+        let transparentPx = 0;
+        let opaquePx = 0;
+        let darkMonoPx = 0;
+        for (let p = 0; p < d.length; p += 4) {
+          if (d[p + 3] < 45) {
+            transparentPx++;
+          } else {
+            opaquePx++;
+            const [, , , ch] = rgbToHsl(d[p], d[p + 1], d[p + 2]);
+            if (ch < 0.12 && relativeLuminance(d[p], d[p + 1], d[p + 2]) < 0.15) {
+              darkMonoPx++;
+            }
+          }
+        }
+        if (transparentPx >= 75 && opaquePx >= 8 && darkMonoPx / opaquePx >= 0.78) {
+          img.setAttribute("data-zld-icoinv", "1");
+        }
+      } catch {
+        // Cross-origin raster image — leave untouched so product thumbnails are never inverted
+      }
+    };
+
+    if (img.complete) tryProbe();
+    else img.addEventListener("load", tryProbe, { once: true });
+  }
+
+  // Tag-Agnostic Viewport-Only Rendered Invariant Check (`*`, Web Components, `::before`/`::after`, Mask Icons, Contrast Invariant)
+  function verifyRenderedElement(el, rect, tokens) {
+    if (!el || el.nodeType !== 1 || !el.isConnected || (el instanceof SVGElement)) return;
+    const tag = el.tagName;
+    if (NON_VISUAL_TAGS.has(tag)) return;
+
+    let cs;
+    try {
+      cs = getComputedStyle(el);
+    } catch {
+      return;
+    }
+    if (!cs || cs.display === "none" || cs.visibility === "hidden") return;
+    if (!rect) rect = el.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) return;
+
+    const hasMask = (cs.webkitMaskImage && cs.webkitMaskImage !== "none") || (cs.maskImage && cs.maskImage !== "none");
+
+    // 1. Rescue runtime CSS `mask-image` dark icons (Iconify / UnoCSS / Nuxt icons)
+    if (hasMask) {
+      const mBg = parseColor(cs.backgroundColor);
+      if (mBg && mBg.a >= 0.3 && relativeLuminance(mBg.r, mBg.g, mBg.b) < 0.30) {
+        const mId = getOrCreateGuardId(cs.backgroundColor, "fg", "", "", "");
+        if (mId) el.setAttribute("data-zld-fb", mId);
+      }
+      return;
+    }
+
+    const isTinyEmptySwatch = (
+      el.childElementCount === 0 &&
+      !FORM_TAGS.has(tag) &&
+      !(el.textContent && el.textContent.trim().length > 0) &&
+      rect.width <= 34 &&
+      rect.height <= 34
+    );
+
+    let fbBg = "";
+    let fbBgImg = "";
+    let fbFg = "";
+
+    const bgStr = cs.backgroundColor;
+    if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent" && !isTinyEmptySwatch) {
+      const bgParsed = parseColor(bgStr);
+      if (bgParsed && bgParsed.a >= 0.16 && relativeLuminance(bgParsed.r, bgParsed.g, bgParsed.b) >= 0.40) {
+        fbBg = bgStr;
+      }
+    }
+
+    const bgImg = cs.backgroundImage;
+    if (bgImg && bgImg !== "none" && !bgImg.includes("url(") && bgImg.includes("gradient(")) {
+      if (transformGradientOrMulti(bgImg, "bg", latestVarMap, null, tokens, location.href)) {
+        fbBgImg = bgImg;
+      }
+    }
+
+    // 2. Check active ::before / ::after card backdrop overlays
+    if (rect.width > 24 && rect.height > 16) {
+      const bef = getComputedStyle(el, "::before");
+      if (bef && bef.content && bef.content !== "none" && bef.content !== "normal") {
+        const bCol = parseColor(bef.backgroundColor);
+        if (bCol && bCol.a >= 0.2 && relativeLuminance(bCol.r, bCol.g, bCol.b) >= 0.42) {
+          const pId = getOrCreateGuardId(bef.backgroundColor, "bg", "", "", "", true);
+          if (pId) el.setAttribute("data-zld-fbb", pId);
+        }
+      }
+      const aft = getComputedStyle(el, "::after");
+      if (aft && aft.content && aft.content !== "none" && aft.content !== "normal") {
+        const aCol = parseColor(aft.backgroundColor);
+        if (aCol && aCol.a >= 0.2 && relativeLuminance(aCol.r, aCol.g, aCol.b) >= 0.42) {
+          const pId = getOrCreateGuardId(aft.backgroundColor, "bg", "", "", "", true);
+          if (pId) el.setAttribute("data-zld-fba", pId);
+        }
+      }
+    }
+
+    // 3. Direct text contrast invariant (neither black-on-black NOR white-on-white can survive!)
+    if (hasDirectText(el) || FORM_TAGS.has(tag)) {
+      const fgStr = cs.color;
+      const fgParsed = fgStr ? parseColor(fgStr) : null;
+      if (fgParsed && fgParsed.a >= 0.25) {
+        const fgLum = relativeLuminance(fgParsed.r, fgParsed.g, fgParsed.b);
+        if (fgLum < 0.30) {
+          const hasPhotoBg = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent");
+          if (!hasPhotoBg) fbFg = fgStr;
+        } else if (fgLum > 0.45 && !fbBg) {
+          // Verify ancestor backdrop isn't still bright white
+          let anc = el.parentElement;
+          let hops = 0;
+          while (anc && anc.nodeType === 1 && hops < 6) {
+            const aBg = getComputedStyle(anc).backgroundColor;
+            const aParsed = parseColor(aBg);
+            if (aParsed && aParsed.a >= 0.25) {
+              if (relativeLuminance(aParsed.r, aParsed.g, aParsed.b) >= 0.40) {
+                const ancCanvas = anc === document.body || anc.id === "app" || anc.id === "__next" || anc.id === "__nuxt" || anc.id === "root";
+                const ancId = getOrCreateGuardId(aBg, ancCanvas ? "bg-canvas" : "bg", "", "", "");
+                if (ancId) anc.setAttribute("data-zld-fb", ancId);
+              }
+              break;
+            }
+            anc = anc.parentElement;
+            hops++;
+          }
+        }
+      }
+    }
+
+    if (fbBg || fbBgImg || fbFg) {
+      const isCanvasEl = el === document.body || el.id === "app" || el.id === "__next" || el.id === "__nuxt" || el.id === "root";
+      const gid = getOrCreateGuardId(fbBg, isCanvasEl ? "bg-canvas" : "bg", fbBgImg, fbFg, "");
+      if (gid) el.setAttribute("data-zld-fb", gid);
+    }
+  }
+
   function ensureViewportObserver() {
     if (viewportObserver || typeof IntersectionObserver !== "function") return viewportObserver;
     viewportObserver = new IntersectionObserver((entries) => {
@@ -2023,72 +2306,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (!entry.isIntersecting) continue;
         const el = entry.target;
         viewportObserver.unobserve(el);
-        if (!el || !el.isConnected || el.hasAttribute("data-zld-fb")) continue;
-
-        let cs;
-        try {
-          cs = getComputedStyle(el);
-        } catch {
-          continue;
-        }
-        if (!cs || cs.display === "none" || cs.visibility === "hidden") continue;
-
-        const rect = entry.boundingClientRect;
-        const tag = el.tagName;
-        const isTinyEmptySwatch = (
-          el.childElementCount === 0 &&
-          !FORM_TAGS.has(tag) &&
-          !(el.textContent && el.textContent.trim().length > 0) &&
-          rect.width <= 34 &&
-          rect.height <= 34
-        );
-
-        let fbBg = "";
-        let fbBgImg = "";
-        let fbFg = "";
-
-        const bgStr = cs.backgroundColor;
-        if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent" && !isTinyEmptySwatch) {
-          const bgParsed = parseColor(bgStr);
-          if (bgParsed && bgParsed.a >= 0.16 && relativeLuminance(bgParsed.r, bgParsed.g, bgParsed.b) >= 0.42) {
-            fbBg = bgStr;
-          }
-        }
-
-        const bgImg = cs.backgroundImage;
-        if (bgImg && bgImg !== "none" && !bgImg.includes("url(") && bgImg.includes("gradient(")) {
-          if (transformGradientOrMulti(bgImg, "bg", latestVarMap, null, tokens, location.href)) {
-            fbBgImg = bgImg;
-          }
-        }
-
-        if (hasDirectText(el) || FORM_TAGS.has(tag)) {
-          const fgStr = cs.color;
-          const fgParsed = fgStr ? parseColor(fgStr) : null;
-          if (fgParsed && fgParsed.a >= 0.25 && relativeLuminance(fgParsed.r, fgParsed.g, fgParsed.b) < 0.30) {
-            const hasPhotoBg = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent");
-            if (!hasPhotoBg) fbFg = fgStr;
-          }
-        }
-
-        if (fbBg || fbBgImg || fbFg) {
-          const isCanvasEl = el === document.body || el.id === "app" || el.id === "__next" || el.id === "__nuxt" || el.id === "root";
-          const gid = getOrCreateGuardId(fbBg, isCanvasEl ? "bg-canvas" : "bg", fbBgImg, fbFg, "");
-          if (gid) el.setAttribute("data-zld-fb", gid);
-          // Also ensure direct dark-text inline children (`span`, `b`, `strong`) inside a fallback-darkened container stay readable
-          if (fbBg && el.children && el.children.length > 0 && el.children.length <= 16) {
-            for (let cIdx = 0; cIdx < el.children.length; cIdx++) {
-              const ch = el.children[cIdx];
-              if (ch.tagName === "SPAN" || ch.tagName === "STRONG" || ch.tagName === "B") {
-                const cFg = parseColor(getComputedStyle(ch).color);
-                if (cFg && cFg.a >= 0.25 && relativeLuminance(cFg.r, cFg.g, cFg.b) < 0.30) {
-                  const fgId = getOrCreateGuardId("", "bg", "", getComputedStyle(ch).color, "");
-                  if (fgId) ch.setAttribute("data-zld-fb", fgId);
-                }
-              }
-            }
-          }
-        }
+        verifyRenderedElement(el, entry.boundingClientRect, tokens);
       }
     }, { rootMargin: "180px 0px" });
     return viewportObserver;
@@ -2098,22 +2316,37 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     if (!smartEngineActive || !root) return;
     const io = ensureViewportObserver();
     if (!io) return;
-    if (root.nodeType === 1 && root.matches && root.matches(VIEWPORT_CANDIDATE_SEL)) {
-      io.observe(root);
+    if (root.nodeType === 1 && !(root instanceof SVGElement)) {
+      if (root.tagName === "IMG") {
+        inspectSmallCutoutRasterIcon(root);
+      } else if (!NON_VISUAL_TAGS.has(root.tagName)) {
+        io.observe(root);
+      }
     }
     if (root.querySelectorAll) {
-      const list = root.querySelectorAll(VIEWPORT_CANDIDATE_SEL);
-      for (let i = 0; i < list.length; i++) {
-        io.observe(list[i]);
+      // Tag-agnostic `*` catches standard HTML tags, `<span>` pills, AND Custom Web Components (`<pz-card>`, `<ty-box>`)!
+      const all = root.querySelectorAll("*");
+      for (let i = 0; i < all.length; i++) {
+        const node = all[i];
+        if (node instanceof SVGElement) continue;
+        const t = node.tagName;
+        if (t === "IMG") {
+          inspectSmallCutoutRasterIcon(node);
+        } else if (!NON_VISUAL_TAGS.has(t)) {
+          io.observe(node);
+        }
+        if (node.shadowRoot) registerShadowRoot(node.shadowRoot);
       }
     }
   }
 
   function resetViewportFallbacks() {
     if (!document.documentElement) return;
-    const marked = document.querySelectorAll("[data-zld-fb]");
+    const marked = document.querySelectorAll("[data-zld-fb], [data-zld-fbb], [data-zld-fba]");
     for (let i = 0; i < marked.length; i++) {
       marked[i].removeAttribute("data-zld-fb");
+      marked[i].removeAttribute("data-zld-fbb");
+      marked[i].removeAttribute("data-zld-fba");
     }
     if (viewportObserver) {
       viewportObserver.disconnect();
@@ -2145,10 +2378,13 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
   function clearAllInlineAndSvgMarks() {
     if (!document.documentElement) return;
-    const marked = document.querySelectorAll("[data-zld-inl], [data-zld-fb]");
+    const marked = document.querySelectorAll("[data-zld-inl], [data-zld-fb], [data-zld-fbb], [data-zld-fba], [data-zld-icoinv]");
     for (let i = 0; i < marked.length; i++) {
       marked[i].removeAttribute("data-zld-inl");
       marked[i].removeAttribute("data-zld-fb");
+      marked[i].removeAttribute("data-zld-fbb");
+      marked[i].removeAttribute("data-zld-fba");
+      marked[i].removeAttribute("data-zld-icoinv");
     }
     const swappedImgs = document.querySelectorAll("img[data-zld-orig-src]");
     for (let i = 0; i < swappedImgs.length; i++) {
@@ -2161,6 +2397,8 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       if (!sr) continue;
       const shadowStyle = sr.querySelector && sr.querySelector("style[data-zld-shadow]");
       if (shadowStyle) shadowStyle.remove();
+      const shadowGuard = sr.querySelector && sr.querySelector("style[data-zld-shadow-guard]");
+      if (shadowGuard) shadowGuard.remove();
     }
   }
 
@@ -2216,11 +2454,14 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
             if (node.nodeType !== 1) continue;
             if (node.id && node.id.startsWith("zld-")) continue;
 
-            if (isSheetElement(node)) {
-              needsSheetRebuild = true;
+            if (isSheetElement(node) || node.tagName === "LINK") {
+              if (isSheetElement(node)) needsSheetRebuild = true;
               if (node.tagName === "LINK") {
                 node.addEventListener("load", () => {
-                  if (smartEngineActive) scheduleSmartRebuild(25);
+                  if (smartEngineActive) {
+                    rebuildSmartCss();
+                    resetViewportFallbacks();
+                  }
                 }, { once: true });
               }
             } else {
@@ -2229,12 +2470,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
               if (node.querySelector && node.querySelector('style, link[rel*="stylesheet" i]')) {
                 needsSheetRebuild = true;
               }
-              if (
-                node.hasAttribute("style") ||
-                node.tagName === "IMG" ||
-                (node.matches && node.matches(VIEWPORT_CANDIDATE_SEL)) ||
-                (node.querySelector && node.querySelector('[style], [bgcolor], img[src*=".svg" i], div, section, article, li, tr, td'))
-              ) {
+              if (!NON_VISUAL_TAGS.has(node.tagName) || node.tagName === "IMG") {
                 pendingInlineNodes.add(node);
               }
             }
@@ -2249,8 +2485,21 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
           if (attr === "rel" || attr === "media" || attr === "disabled" || attr === "href") {
             // Catch Nuxt/Vite/Next/WP async `<link rel="preload" onload="this.rel='stylesheet'">` and `media="print" -> "all"`!
             if (target.tagName === "LINK" || target.tagName === "STYLE") {
-              resetViewportFallbacks();
               needsSheetRebuild = true;
+              if (target.tagName === "LINK") {
+                target.addEventListener("load", () => {
+                  if (smartEngineActive) {
+                    rebuildSmartCss();
+                    resetViewportFallbacks();
+                  }
+                }, { once: true });
+              }
+              setTimeout(() => {
+                if (smartEngineActive) {
+                  rebuildSmartCss();
+                  resetViewportFallbacks();
+                }
+              }, 110);
             }
           } else if (attr === "style") {
             const st = target.getAttribute("style") || "";
@@ -2614,6 +2863,63 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
   } else {
     runPostLoadTasks();
   }
+
+  // Event-driven passive interaction hook (tabs, accordions, dropdowns, filter pills) — 0% idle/scroll CPU!
+  function handleUserInteraction(ev) {
+    if (!smartEngineActive || !document.body) return;
+    if (interactionTimer) clearTimeout(interactionTimer);
+    const rawTarget = (ev.composedPath && ev.composedPath()[0]) || ev.target;
+    const target = rawTarget && rawTarget.nodeType === 1 ? rawTarget : null;
+    interactionTimer = setTimeout(() => {
+      interactionTimer = null;
+      if (!smartEngineActive || !document.body) return;
+      if (hasCssInJsRuleChanges()) {
+        rebuildSmartCss();
+      }
+      const tokens = computePaletteTokens(currentEffective);
+      const vh = window.innerHeight || 900;
+      const directSet = new Set();
+
+      if (target && target.isConnected) {
+        let cur = target;
+        for (let h = 0; h < 4 && cur && cur.nodeType === 1 && cur !== document.documentElement; h++) {
+          directSet.add(cur);
+          const par = cur.parentElement;
+          if (par && par !== document.documentElement && par.childElementCount <= 24) {
+            const kids = par.children;
+            for (let k = 0; k < kids.length; k++) directSet.add(kids[k]);
+          }
+          if (cur === document.body) break;
+          cur = par;
+        }
+      }
+
+      for (const node of directSet) {
+        if (!node.isConnected || (node instanceof SVGElement) || NON_VISUAL_TAGS.has(node.tagName)) continue;
+        if (node.hasAttribute("data-zld-fb")) node.removeAttribute("data-zld-fb");
+        if (node.hasAttribute("data-zld-fbb")) node.removeAttribute("data-zld-fbb");
+        if (node.hasAttribute("data-zld-fba")) node.removeAttribute("data-zld-fba");
+        const r = node.getBoundingClientRect();
+        if (r.bottom >= -180 && r.top <= vh + 180) {
+          verifyRenderedElement(node, r, tokens);
+        }
+      }
+
+      const scope = (target && target.parentElement && target.parentElement.parentElement && target.parentElement.parentElement !== document.documentElement)
+        ? target.parentElement.parentElement
+        : (target && target.parentElement) || document.body;
+      if (scope && scope.isConnected) {
+        observeViewportCandidates(scope);
+      }
+    }, 45);
+  }
+
+  document.addEventListener("click", handleUserInteraction, { passive: true, capture: true });
+  document.addEventListener("keyup", (ev) => {
+    if (ev.key === "Enter" || ev.key === " " || ev.key === "Escape" || ev.key === "Tab") {
+      handleUserInteraction(ev);
+    }
+  }, { passive: true, capture: true });
 
   if ("navigation" in window && window.navigation && typeof window.navigation.addEventListener === "function") {
     window.navigation.addEventListener("navigatesuccess", () => {
