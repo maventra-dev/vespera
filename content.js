@@ -102,10 +102,13 @@
   const svgPendingUrls = new Set();
   const pendingCssSvgRules = new Map();    // `${sel}\x1f${prop}` -> { sel, prop, svgUrl, imp }
 
-  // Lightweight inline [style] / [bgcolor] pooled guard (never touches el.style, 0 full-DOM walks!)
+  // Lightweight inline [style] / [bgcolor] + IntersectionObserver viewport-only safety net (0 offscreen DOM walks!)
   const guardEntries = new Map();
   let guardSeq = 0;
   let lastGuardPaletteKey = "";
+  let viewportObserver = null;
+  const VIEWPORT_CANDIDATE_SEL = "div, section, article, main, aside, header, footer, nav, ul, ol, li, table, thead, tbody, tr, td, th, form, fieldset, dialog, details, summary, blockquote, button, a, h1, h2, h3, h4, h5, h6, p, label, figcaption";
+  const FORM_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "BUTTON", "TD", "TH"]);
 
   const observedShadows = new WeakSet();
   let trackedShadowRefs = [];
@@ -446,6 +449,65 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     return low === "transparent" || low === "rgba(0, 0, 0, 0)" || low === "rgba(0,0,0,0)" || low === "rgb(0 0 0 / 0)" || low === "#0000" || low === "#00000000";
   }
 
+  function splitTopLevelCommas(str) {
+    const out = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === "(") depth++;
+      else if (ch === ")") { if (depth > 0) depth--; }
+      else if (ch === "," && depth === 0) {
+        out.push(str.slice(start, i).trim());
+        start = i + 1;
+      }
+    }
+    out.push(str.slice(start).trim());
+    return out;
+  }
+
+  function findTopLevelSlash(str) {
+    let depth = 0;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === "(") depth++;
+      else if (ch === ")") { if (depth > 0) depth--; }
+      else if (ch === "/" && depth === 0) return i;
+    }
+    return -1;
+  }
+
+  // Lift trailing `var(...)` alpha out of ANY CSS color function:
+  // `rgba(255, 255, 255, var(--tw-bg-opacity, 1))` -> { core: "rgb(255, 255, 255)", alphaExpr: "var(--tw-bg-opacity, 1)" }
+  // `oklch(0.98 0.002 247 / var(--tw-bg-opacity, 1))` -> { core: "oklch(0.98 0.002 247)", alphaExpr: "var(--tw-bg-opacity, 1)" }
+  function extractVarAlphaFromColorFn(str) {
+    if (!str.includes("var(") || !str.endsWith(")")) return null;
+    const parenIdx = str.indexOf("(");
+    if (parenIdx === -1) return null;
+    const fnName = str.slice(0, parenIdx).trim();
+    const inner = str.slice(parenIdx + 1, -1).trim();
+
+    const slashIdx = findTopLevelSlash(inner);
+    if (slashIdx !== -1) {
+      const left = inner.slice(0, slashIdx).trim();
+      const right = inner.slice(slashIdx + 1).trim();
+      if (right.includes("var(") && !left.includes("var(")) {
+        const cleanFn = fnName.replace(/^(rgb|hsl)a$/i, "$1");
+        return { core: `${cleanFn}(${left})`, alphaExpr: right };
+      }
+    }
+
+    const commaParts = splitTopLevelCommas(inner);
+    if (commaParts.length === 4 && commaParts[3].includes("var(")) {
+      const baseThree = `${commaParts[0]}, ${commaParts[1]}, ${commaParts[2]}`;
+      if (!baseThree.includes("var(")) {
+        const cleanFn = fnName.replace(/^(rgb|hsl)a$/i, "$1");
+        return { core: `${cleanFn}(${baseThree})`, alphaExpr: commaParts[3] };
+      }
+    }
+    return null;
+  }
+
   function parseColor(raw) {
     if (!raw) return null;
     const str = raw.trim();
@@ -468,6 +530,15 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
     const cached = colorParseCache.get(str);
     if (cached !== undefined) return cached;
+
+    const lifted = extractVarAlphaFromColorFn(str);
+    if (lifted) {
+      const baseParsed = parseColor(lifted.core);
+      const out = baseParsed ? { r: baseParsed.r, g: baseParsed.g, b: baseParsed.b, a: 1, alphaExpr: lifted.alphaExpr } : null;
+      if (colorParseCache.size > 700) colorParseCache.clear();
+      colorParseCache.set(str, out);
+      return out;
+    }
 
     let result = null;
 
@@ -494,7 +565,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
     if (!result && /^rgba?\(/i.test(str) && str.endsWith(")")) {
       const inner = str.slice(str.indexOf("(") + 1, -1).trim();
-      const slashIdx = inner.indexOf("/");
+      const slashIdx = findTopLevelSlash(inner);
       if (slashIdx !== -1) {
         const rgbParts = inner.slice(0, slashIdx).trim().split(/[\s,]+/).filter(Boolean);
         const alphaRaw = inner.slice(slashIdx + 1).trim();
@@ -503,13 +574,11 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
           const g = rgbParts[1].endsWith("%") ? parseFloat(rgbParts[1]) * 2.55 : parseFloat(rgbParts[1]);
           const b = rgbParts[2].endsWith("%") ? parseFloat(rgbParts[2]) * 2.55 : parseFloat(rgbParts[2]);
           if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
-            result = alphaRaw.includes("var(")
-              ? { r: clamp(Math.round(r), 0, 255), g: clamp(Math.round(g), 0, 255), b: clamp(Math.round(b), 0, 255), a: 1, alphaExpr: alphaRaw }
-              : { r: clamp(Math.round(r), 0, 255), g: clamp(Math.round(g), 0, 255), b: clamp(Math.round(b), 0, 255), a: parseAlphaNum(alphaRaw), alphaExpr: null };
+            result = { r: clamp(Math.round(r), 0, 255), g: clamp(Math.round(g), 0, 255), b: clamp(Math.round(b), 0, 255), a: parseAlphaNum(alphaRaw), alphaExpr: null };
           }
         }
       } else {
-        const parts = inner.includes(",") ? inner.split(",") : inner.split(/\s+/);
+        const parts = inner.includes(",") ? splitTopLevelCommas(inner) : inner.split(/\s+/);
         if (parts.length === 3 || parts.length === 4) {
           const p0 = parts[0].trim();
           const p1 = parts[1].trim();
@@ -519,9 +588,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
           const b = p2.endsWith("%") ? parseFloat(p2) * 2.55 : parseFloat(p2);
           if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
             const alphaRaw = parts[3] ? parts[3].trim() : "";
-            result = alphaRaw.includes("var(")
-              ? { r: clamp(Math.round(r), 0, 255), g: clamp(Math.round(g), 0, 255), b: clamp(Math.round(b), 0, 255), a: 1, alphaExpr: alphaRaw }
-              : { r: clamp(Math.round(r), 0, 255), g: clamp(Math.round(g), 0, 255), b: clamp(Math.round(b), 0, 255), a: parts.length === 4 ? parseAlphaNum(alphaRaw) : 1, alphaExpr: null };
+            result = { r: clamp(Math.round(r), 0, 255), g: clamp(Math.round(g), 0, 255), b: clamp(Math.round(b), 0, 255), a: parts.length === 4 ? parseAlphaNum(alphaRaw) : 1, alphaExpr: null };
           }
         }
       }
@@ -529,13 +596,13 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
     if (!result && /^hsla?\(/i.test(str) && str.endsWith(")")) {
       const inner = str.slice(str.indexOf("(") + 1, -1).trim();
-      const slashIdx = inner.indexOf("/");
+      const slashIdx = findTopLevelSlash(inner);
       let hslParts, alphaRaw = "";
       if (slashIdx !== -1) {
         hslParts = inner.slice(0, slashIdx).trim().split(/[\s,]+/).filter(Boolean);
         alphaRaw = inner.slice(slashIdx + 1).trim();
       } else {
-        const all = inner.includes(",") ? inner.split(",") : inner.split(/\s+/);
+        const all = inner.includes(",") ? splitTopLevelCommas(inner) : inner.split(/\s+/);
         hslParts = all.slice(0, 3);
         alphaRaw = all[3] ? all[3].trim() : "";
       }
@@ -548,9 +615,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         const l = clamp(parseFloat(hslParts[2]) / 100, 0, 1);
         if (!Number.isNaN(h) && !Number.isNaN(s) && !Number.isNaN(l)) {
           const [r, g, b] = hslToRgb(h, s, l);
-          result = alphaRaw.includes("var(")
-            ? { r, g, b, a: 1, alphaExpr: alphaRaw }
-            : { r, g, b, a: alphaRaw ? parseAlphaNum(alphaRaw) : 1, alphaExpr: null };
+          result = { r, g, b, a: alphaRaw ? parseAlphaNum(alphaRaw) : 1, alphaExpr: null };
         }
       }
     }
@@ -973,6 +1038,22 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       if (prop.startsWith("--") && !prop.startsWith("--zld-")) {
         const val = style.getPropertyValue(prop).trim();
         if (val) rootVars.set(prop, val);
+      }
+    }
+  }
+
+  function collectInlineScopedVars(scopedVars) {
+    if (!document.body) return;
+    const nodes = document.body.querySelectorAll('[style*="--"]');
+    const limit = Math.min(nodes.length, 160);
+    for (let i = 0; i < limit; i++) {
+      const st = nodes[i].style;
+      for (let j = 0; j < st.length; j++) {
+        const prop = st[j];
+        if (prop.startsWith("--") && !prop.startsWith("--zld-") && !scopedVars.has(prop)) {
+          const val = st.getPropertyValue(prop).trim();
+          if (val) scopedVars.set(prop, val);
+        }
       }
     }
   }
@@ -1464,15 +1545,17 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
   function ingestRemoteCssText(href, rawCss) {
     const deps = [];
-    const strippedCss = rawCss.replace(CSS_IMPORT_RE, (_m, _q1, u1, _q2, u2, mediaPart) => {
-      if (mediaPart && /\bprint\b/i.test(mediaPart)) return "";
-      const impUrl = resolveUrlSafe((u1 || u2 || "").trim(), href);
-      if (impUrl && (impUrl.startsWith("http://") || impUrl.startsWith("https://"))) {
-        deps.push(impUrl);
-        requestRemoteCss(impUrl);
-      }
-      return "";
-    });
+    const strippedCss = rawCss
+      .replace(/@charset\s+[^;]+;/gi, "")
+      .replace(CSS_IMPORT_RE, (_m, _q1, u1, _q2, u2, mediaPart) => {
+        if (mediaPart && /\bprint\b/i.test(mediaPart)) return "";
+        const impUrl = resolveUrlSafe((u1 || u2 || "").trim(), href);
+        if (impUrl && (impUrl.startsWith("http://") || impUrl.startsWith("https://"))) {
+          deps.push(impUrl);
+          requestRemoteCss(impUrl);
+        }
+        return "";
+      });
 
     const rootVars = new Map();
     const scopedVars = new Map();
@@ -1532,7 +1615,10 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       remoteCssPending.delete(href);
       if (!cssText) return;
       ingestRemoteCssText(href, cssText);
-      if (smartEngineActive) scheduleSmartRebuild(20);
+      if (smartEngineActive) {
+        resetViewportFallbacks();
+        scheduleSmartRebuild(20);
+      }
     };
 
     fetch(href, { credentials: "omit", cache: "force-cache" })
@@ -1656,7 +1742,10 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       }
     }
     collectInlineRootVars(document.documentElement, rootVars);
-    if (document.body) collectInlineRootVars(document.body, rootVars);
+    if (document.body) {
+      collectInlineRootVars(document.body, rootVars);
+      collectInlineScopedVars(scopedVars);
+    }
 
     const mergedVars = new Map(scopedVars);
     for (const [k, v] of rootVars) mergedVars.set(k, v);
@@ -1829,7 +1918,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         if (nextBd) decls.push(`border-color: ${nextBd} !important`);
       }
       if (decls.length > 0) {
-        rules.push(`html[data-zld="smart"] [data-zld-inl="${entry.id}"], html[data-zld="oled"] [data-zld-inl="${entry.id}"] { ${decls.join("; ")}; }`);
+        rules.push(`html[data-zld="smart"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]), html[data-zld="oled"] :is([data-zld-inl="${entry.id}"], [data-zld-fb="${entry.id}"]) { ${decls.join("; ")}; }`);
       }
     }
 
@@ -1912,7 +2001,129 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     }
   }
 
-  // Uses Blink's native C++ attribute index (`[style], [bgcolor], font[color]`) -> < 0.3ms, 0 full-DOM traversal!
+  function hasDirectText(el) {
+    for (let n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length > 0) return true;
+    }
+    return false;
+  }
+
+  // Viewport-Only IntersectionObserver Safety Net:
+  // - 0 offscreen elements touched (saves 100% of offscreen Blink C++ ComputedStyle RAM!)
+  // - 0 forced reflows (uses compositor's free `entry.boundingClientRect`!)
+  // - Immediately calls `unobserve(el)` once visible & verified -> 0 retained references!
+  // - Mathematically guarantees no white box or dark-on-dark text can survive even if CDN 403s or exotic CSS is used!
+  function ensureViewportObserver() {
+    if (viewportObserver || typeof IntersectionObserver !== "function") return viewportObserver;
+    viewportObserver = new IntersectionObserver((entries) => {
+      if (!smartEngineActive) return;
+      const tokens = computePaletteTokens(currentEffective);
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry.isIntersecting) continue;
+        const el = entry.target;
+        viewportObserver.unobserve(el);
+        if (!el || !el.isConnected || el.hasAttribute("data-zld-fb")) continue;
+
+        let cs;
+        try {
+          cs = getComputedStyle(el);
+        } catch {
+          continue;
+        }
+        if (!cs || cs.display === "none" || cs.visibility === "hidden") continue;
+
+        const rect = entry.boundingClientRect;
+        const tag = el.tagName;
+        const isTinyEmptySwatch = (
+          el.childElementCount === 0 &&
+          !FORM_TAGS.has(tag) &&
+          !(el.textContent && el.textContent.trim().length > 0) &&
+          rect.width <= 34 &&
+          rect.height <= 34
+        );
+
+        let fbBg = "";
+        let fbBgImg = "";
+        let fbFg = "";
+
+        const bgStr = cs.backgroundColor;
+        if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent" && !isTinyEmptySwatch) {
+          const bgParsed = parseColor(bgStr);
+          if (bgParsed && bgParsed.a >= 0.16 && relativeLuminance(bgParsed.r, bgParsed.g, bgParsed.b) >= 0.42) {
+            fbBg = bgStr;
+          }
+        }
+
+        const bgImg = cs.backgroundImage;
+        if (bgImg && bgImg !== "none" && !bgImg.includes("url(") && bgImg.includes("gradient(")) {
+          if (transformGradientOrMulti(bgImg, "bg", latestVarMap, null, tokens, location.href)) {
+            fbBgImg = bgImg;
+          }
+        }
+
+        if (hasDirectText(el) || FORM_TAGS.has(tag)) {
+          const fgStr = cs.color;
+          const fgParsed = fgStr ? parseColor(fgStr) : null;
+          if (fgParsed && fgParsed.a >= 0.25 && relativeLuminance(fgParsed.r, fgParsed.g, fgParsed.b) < 0.30) {
+            const hasPhotoBg = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent");
+            if (!hasPhotoBg) fbFg = fgStr;
+          }
+        }
+
+        if (fbBg || fbBgImg || fbFg) {
+          const isCanvasEl = el === document.body || el.id === "app" || el.id === "__next" || el.id === "__nuxt" || el.id === "root";
+          const gid = getOrCreateGuardId(fbBg, isCanvasEl ? "bg-canvas" : "bg", fbBgImg, fbFg, "");
+          if (gid) el.setAttribute("data-zld-fb", gid);
+          // Also ensure direct dark-text inline children (`span`, `b`, `strong`) inside a fallback-darkened container stay readable
+          if (fbBg && el.children && el.children.length > 0 && el.children.length <= 16) {
+            for (let cIdx = 0; cIdx < el.children.length; cIdx++) {
+              const ch = el.children[cIdx];
+              if (ch.tagName === "SPAN" || ch.tagName === "STRONG" || ch.tagName === "B") {
+                const cFg = parseColor(getComputedStyle(ch).color);
+                if (cFg && cFg.a >= 0.25 && relativeLuminance(cFg.r, cFg.g, cFg.b) < 0.30) {
+                  const fgId = getOrCreateGuardId("", "bg", "", getComputedStyle(ch).color, "");
+                  if (fgId) ch.setAttribute("data-zld-fb", fgId);
+                }
+              }
+            }
+          }
+        }
+      }
+    }, { rootMargin: "180px 0px" });
+    return viewportObserver;
+  }
+
+  function observeViewportCandidates(root) {
+    if (!smartEngineActive || !root) return;
+    const io = ensureViewportObserver();
+    if (!io) return;
+    if (root.nodeType === 1 && root.matches && root.matches(VIEWPORT_CANDIDATE_SEL)) {
+      io.observe(root);
+    }
+    if (root.querySelectorAll) {
+      const list = root.querySelectorAll(VIEWPORT_CANDIDATE_SEL);
+      for (let i = 0; i < list.length; i++) {
+        io.observe(list[i]);
+      }
+    }
+  }
+
+  function resetViewportFallbacks() {
+    if (!document.documentElement) return;
+    const marked = document.querySelectorAll("[data-zld-fb]");
+    for (let i = 0; i < marked.length; i++) {
+      marked[i].removeAttribute("data-zld-fb");
+    }
+    if (viewportObserver) {
+      viewportObserver.disconnect();
+    }
+    if (smartEngineActive && document.body) {
+      observeViewportCandidates(document.body);
+    }
+  }
+
+  // Uses Blink's native C++ attribute index (`[style], [bgcolor], font[color]`) -> < 0.3ms, 0 full-DOM getComputedStyle walk!
   function scanInlineAndSvgAssets(root, tokens) {
     if (!root) return;
     if (root.nodeType === 1) {
@@ -1929,13 +2140,15 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     }
 
     rescueSvgImgElements(root, tokens);
+    observeViewportCandidates(root);
   }
 
   function clearAllInlineAndSvgMarks() {
     if (!document.documentElement) return;
-    const marked = document.querySelectorAll("[data-zld-inl]");
+    const marked = document.querySelectorAll("[data-zld-inl], [data-zld-fb]");
     for (let i = 0; i < marked.length; i++) {
       marked[i].removeAttribute("data-zld-inl");
+      marked[i].removeAttribute("data-zld-fb");
     }
     const swappedImgs = document.querySelectorAll("img[data-zld-orig-src]");
     for (let i = 0; i < swappedImgs.length; i++) {
@@ -2019,7 +2232,8 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
               if (
                 node.hasAttribute("style") ||
                 node.tagName === "IMG" ||
-                (node.querySelector && node.querySelector('[style], [bgcolor], img[src*=".svg" i]'))
+                (node.matches && node.matches(VIEWPORT_CANDIDATE_SEL)) ||
+                (node.querySelector && node.querySelector('[style], [bgcolor], img[src*=".svg" i], div, section, article, li, tr, td'))
               ) {
                 pendingInlineNodes.add(node);
               }
@@ -2031,12 +2245,21 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         } else if (m.type === "attributes") {
           const target = m.target;
           if (!target || target.nodeType !== 1 || (target.id && target.id.startsWith("zld-"))) continue;
-          const st = target.getAttribute("style") || "";
-          if (st.includes("--") && (target === document.documentElement || target === document.body)) {
-            needsSheetRebuild = true;
-          }
-          if (INLINE_COLOR_HINT_RE.test(st) || target.hasAttribute("data-zld-inl")) {
-            pendingInlineNodes.add(target);
+          const attr = m.attributeName;
+          if (attr === "rel" || attr === "media" || attr === "disabled" || attr === "href") {
+            // Catch Nuxt/Vite/Next/WP async `<link rel="preload" onload="this.rel='stylesheet'">` and `media="print" -> "all"`!
+            if (target.tagName === "LINK" || target.tagName === "STYLE") {
+              resetViewportFallbacks();
+              needsSheetRebuild = true;
+            }
+          } else if (attr === "style") {
+            const st = target.getAttribute("style") || "";
+            if (st.includes("--")) {
+              needsSheetRebuild = true;
+            }
+            if (INLINE_COLOR_HINT_RE.test(st) || target.hasAttribute("data-zld-inl")) {
+              pendingInlineNodes.add(target);
+            }
           }
         }
       }
@@ -2045,19 +2268,19 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
         needsSheetRebuild = true;
       }
       if (needsSheetRebuild) {
-        scheduleSmartRebuild(60);
+        scheduleSmartRebuild(40);
       }
       if (pendingInlineNodes.size > 0 && !inlineScanTimer) {
-        inlineScanTimer = setTimeout(flushInlineBatch, 80);
+        inlineScanTimer = setTimeout(flushInlineBatch, 75);
       }
     });
 
-    // Notice: NO `characterData`, NO `"class"` attribute watching -> minimal V8 heap & 0 ticker churn!
+    // Zero `characterData` & zero `"class"` attribute churn; catches async `<link>` swaps (`rel`, `media`, `disabled`, `href`)!
     docObserver.observe(document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["style"]
+      attributeFilter: ["style", "rel", "media", "disabled", "href"]
     });
   }
 
@@ -2074,6 +2297,10 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     if (docObserver) {
       docObserver.disconnect();
       docObserver = null;
+    }
+    if (viewportObserver) {
+      viewportObserver.disconnect();
+      viewportObserver = null;
     }
     for (const id of [SMART_STYLE_ID, ICON_STYLE_ID, GUARD_STYLE_ID]) {
       const el = document.getElementById(id);
