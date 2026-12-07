@@ -1,9 +1,31 @@
-// background.js — Vespera Service Worker
+// background.js — Vespera Service Worker (Low-Memory LRU)
 "use strict";
 
-const cssCache = new Map();
-const MAX_CACHE_ENTRIES = 120;
-const MAX_CSS_BYTES = 8_000_000;
+const cssCache = new Map(); // url -> { css, bytes }
+const MAX_CACHE_ENTRIES = 35;
+const MAX_CSS_BYTES = 5_000_000;
+const MAX_TOTAL_CACHE_BYTES = 10_000_000; // Strict ~10 MB total RAM ceiling across all tabs
+let totalCachedBytes = 0;
+
+function cacheStylesheet(url, text) {
+  const bytes = text.length * 2;
+  if (bytes > MAX_CSS_BYTES || bytes > MAX_TOTAL_CACHE_BYTES) return;
+
+  if (cssCache.has(url)) {
+    totalCachedBytes -= cssCache.get(url).bytes;
+    cssCache.delete(url);
+  }
+
+  while (cssCache.size >= MAX_CACHE_ENTRIES || (totalCachedBytes + bytes > MAX_TOTAL_CACHE_BYTES && cssCache.size > 0)) {
+    const oldestKey = cssCache.keys().next().value;
+    const oldest = cssCache.get(oldestKey);
+    totalCachedBytes -= oldest ? oldest.bytes : 0;
+    cssCache.delete(oldestKey);
+  }
+
+  cssCache.set(url, { css: text, bytes });
+  totalCachedBytes += bytes;
+}
 
 function updateBadge(tabId, state) {
   if (!tabId) return;
@@ -29,7 +51,7 @@ function updateBadge(tabId, state) {
 async function fetchStylesheetText(url) {
   const headers = { Accept: "text/css,*/*;q=0.1" };
   try {
-    const res = await fetch(url, { credentials: "omit", cache: "default", headers });
+    const res = await fetch(url, { credentials: "omit", cache: "force-cache", headers });
     if (res.ok) return await res.text();
   } catch {
     // Retry below with credentials included for cookie/CDN-gated assets
@@ -70,21 +92,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     if (cssCache.has(url)) {
-      sendResponse({ ok: true, css: cssCache.get(url) });
+      const hit = cssCache.get(url);
+      // Refresh LRU order
+      cssCache.delete(url);
+      cssCache.set(url, hit);
+      sendResponse({ ok: true, css: hit.css });
       return;
     }
 
     fetchStylesheetText(url)
       .then((text) => {
-        if (typeof text !== "string" || text.length > MAX_CSS_BYTES) {
+        if (typeof text !== "string" || text.length * 2 > MAX_CSS_BYTES) {
           sendResponse({ ok: false });
           return;
         }
-        if (cssCache.size >= MAX_CACHE_ENTRIES) {
-          const firstKey = cssCache.keys().next().value;
-          cssCache.delete(firstKey);
-        }
-        cssCache.set(url, text);
+        cacheStylesheet(url, text);
         sendResponse({ ok: true, css: text });
       })
       .catch(() => {

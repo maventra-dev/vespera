@@ -15,6 +15,22 @@
     }
   })();
 
+  // Zero-allocation early exit for invisible ad, pixel, and telemetry subframes
+  if (!IS_TOP_FRAME) {
+    const subHost = location.hostname || "";
+    if (/(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|googletagmanager\.com|google-analytics\.com|googleadservices\.com|criteo\.(?:com|net)|taboola\.com|outbrain\.com|hotjar\.com|clarity\.ms|facebook\.net|connect\.facebook\.com|tiktokw\.us|adjust\.com|appsflyer\.com)$/i.test(subHost)) {
+      return;
+    }
+    try {
+      const fe = window.frameElement;
+      if (fe && (fe.hidden || fe.getAttribute("aria-hidden") === "true" || fe.style.display === "none" || fe.style.visibility === "hidden")) {
+        return;
+      }
+    } catch {
+      // Cross-origin frameElement access restricted — continue normally
+    }
+  }
+
   function resolveEffectiveHost() {
     if (IS_TOP_FRAME && location.hostname) return location.hostname;
     try {
@@ -73,18 +89,19 @@
 
   const colorParseCache = new Map();
   const sheetRewriteCache = new WeakMap();
-  const remoteSheetCache = new Map();      // url -> CSSStyleSheet
+  const remoteSheetCache = new Map();      // url -> CSSStyleSheet (capped)
   const remoteImportDeps = new Map();      // url -> string[] imported child urls
-  const remoteCssTextCache = new Map();
+  const remoteFetchedUrls = new Set();     // url set only (0 duplicate CSS strings in RAM!)
   const remoteCssPending = new Set();
 
-  // Tier-2 Zero-Lag Guard state (never mutates el.style!)
+  // Tier-2 Zero-Lag Guard state (never mutates el.style, WeakRef-safe!)
   const guardEntries = new Map();          // sig -> { id, rawBg, rawBgRole, rawBgImg, rawFg, rawBd }
   let guardSeq = 0;
   let lastGuardPaletteKey = "";
   let inspectedElements = new WeakSet();
   const pendingScanRoots = new Set();
-  const trackedShadowRoots = new Set();
+  const observedShadows = new WeakSet();
+  let trackedShadowRefs = [];              // WeakRef<ShadowRoot>[] — never pins detached DOM!
   let latestVarMap = new Map();
   let probeCtx = null;
   let svgImgProbeCanvas = null;
@@ -551,7 +568,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       }
     }
 
-    if (colorParseCache.size > 6000) colorParseCache.clear();
+    if (colorParseCache.size > 800) colorParseCache.clear();
     colorParseCache.set(str, result);
     return result;
   }
@@ -1226,7 +1243,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
   const CSS_IMPORT_RE = /@import\s+(?:url\(\s*(['"]?)([^'")]+)\1\s*\)|(['"])([^'"]+)\3)\s*([^;]*);/gi;
 
   function parseAndCacheRemoteCss(href, rawCss) {
-    remoteCssTextCache.set(href, rawCss);
+    remoteFetchedUrls.add(href);
     const deps = [];
     const strippedCss = rawCss.replace(CSS_IMPORT_RE, (_m, _q1, u1, _q2, u2, mediaPart) => {
       if (mediaPart && /\bprint\b/i.test(mediaPart)) return "";
@@ -1243,6 +1260,10 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       const parsedSheet = new CSSStyleSheet();
       parsedSheet.replaceSync(strippedCss);
       Object.defineProperty(parsedSheet, "__zldHref", { value: href, enumerable: false });
+      if (remoteSheetCache.size >= 24) {
+        const oldest = remoteSheetCache.keys().next().value;
+        remoteSheetCache.delete(oldest);
+      }
       remoteSheetCache.set(href, parsedSheet);
     } catch {
       // Ignore unparseable stylesheet
@@ -1251,7 +1272,7 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
 
   function requestRemoteCss(href) {
     if (!href || (!href.startsWith("http://") && !href.startsWith("https://"))) return;
-    if (remoteCssTextCache.has(href) || remoteCssPending.has(href)) return;
+    if (remoteFetchedUrls.has(href) || remoteCssPending.has(href)) return;
     remoteCssPending.add(href);
 
     const onLoaded = (cssText) => {
@@ -1428,14 +1449,16 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     }
     syncStyleOrder();
 
-    if (trackedShadowRoots.size > 0) {
-      for (const sr of trackedShadowRoots) {
-        if (sr.host && sr.host.isConnected) {
+    if (trackedShadowRefs.length > 0) {
+      const aliveRefs = [];
+      for (let i = 0; i < trackedShadowRefs.length; i++) {
+        const sr = trackedShadowRefs[i].deref();
+        if (sr && sr.host && sr.host.isConnected) {
+          aliveRefs.push(trackedShadowRefs[i]);
           rebuildShadowRootCss(sr, tokens, osPrefersDark);
-        } else {
-          trackedShadowRoots.delete(sr);
         }
       }
+      trackedShadowRefs = aliveRefs;
     }
 
     if (document.body) {
@@ -1499,8 +1522,9 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
   }
 
   function registerShadowRoot(shadowRoot) {
-    if (!shadowRoot || trackedShadowRoots.has(shadowRoot)) return;
-    trackedShadowRoots.add(shadowRoot);
+    if (!shadowRoot || observedShadows.has(shadowRoot)) return;
+    observedShadows.add(shadowRoot);
+    trackedShadowRefs.push(new WeakRef(shadowRoot));
     if (smartEngineActive) {
       const tokens = computePaletteTokens(currentEffective);
       const osPrefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
@@ -1968,7 +1992,9 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
       marked[i].removeAttribute("data-zld-svgs");
       marked[i].removeAttribute("data-zld-svglogo");
     }
-    for (const sr of trackedShadowRoots) {
+    for (let i = 0; i < trackedShadowRefs.length; i++) {
+      const sr = trackedShadowRefs[i].deref();
+      if (!sr) continue;
       const shadowStyle = sr.querySelector && sr.querySelector("style[data-zld-shadow]");
       if (shadowStyle) shadowStyle.remove();
       const sbg = sr.querySelectorAll && sr.querySelectorAll("[data-zld-sbg], [data-zld-sfg]");
@@ -2086,7 +2112,6 @@ html[data-zld="filter"][data-zld-canvas="1"] canvas {
     docObserver.observe(document.documentElement, {
       childList: true,
       subtree: true,
-      characterData: true,
       attributes: true,
       attributeFilter: ["style", "class", "bgcolor"]
     });
