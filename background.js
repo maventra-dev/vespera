@@ -1,4 +1,4 @@
-// background.js — Vespera v4.0 Off-Thread Service Worker (Strict 6 MB Shared LRU)
+// background.js — Vespera v4.4 Off-Thread Service Worker (Strict 6 MB Shared LRU)
 "use strict";
 
 importScripts("engine.js");
@@ -99,8 +99,10 @@ async function handleCompileCss(msg) {
 
 async function handleRewriteSvg(msg) {
   const { url, settings } = msg;
+  const asBg = Boolean(msg.asBg);
+  const protectLight = Boolean(msg.protectLight);
   const tokens = E.computeTokens(settings);
-  const cacheKey = `svg|${url}|${tokens.fgHex}|${tokens.wellHex}`;
+  const cacheKey = `svg|${url}|${tokens.fgHex}|${tokens.wellHex}|${asBg ? 1 : 0}|${protectLight ? 1 : 0}`;
   const cached = lruGet(cacheKey);
   if (cached !== undefined) return { ok: true, dataUri: cached };
 
@@ -111,7 +113,7 @@ async function handleRewriteSvg(msg) {
       lruSet(cacheKey, null, 64);
       return { ok: true, dataUri: null };
     }
-    const dataUri = E.rewriteSvgXml(xml, tokens);
+    const dataUri = E.rewriteSvgXml(xml, tokens, asBg, protectLight);
     lruSet(cacheKey, dataUri, dataUri ? dataUri.length * 2 : 64);
     return { ok: true, dataUri };
   });
@@ -175,6 +177,10 @@ async function handleRewriteImg(msg) {
       const imgData = ctx.getImageData(0, 0, w, h);
       const changed = E.rewriteCutoutRgbaPixels(imgData.data, w, h, tokens);
       if (!changed) {
+        if (E.isOpaqueWhitePlate(imgData.data, w, h)) {
+          lruSet(cacheKey, "!inv", 16);
+          return { ok: true, dataUri: "!inv" };
+        }
         lruSet(cacheKey, null, 64);
         return { ok: true, dataUri: null };
       }

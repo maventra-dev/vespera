@@ -1,4 +1,4 @@
-// content.js — Vespera v4.0 Zero-Lag Modular AdoptedStyleSheets & Batched Viewport Engine
+// content.js — Vespera v4.4 Zero-Lag Modular AdoptedStyleSheets & Batched Viewport Engine
 (() => {
   "use strict";
 
@@ -9,18 +9,14 @@
     try { return window.self === window.top; } catch { return false; }
   })();
 
-  // Zero-allocation immediate bailout on invisible ad / telemetry / pixel subframes
+  // Zero-allocation immediate bailout on known ad / telemetry / pixel subframes.
+  // NOTE: a frame that starts `display:none` and is revealed later (notification modals,
+  // chat widgets) must NOT be skipped here - it would stay light forever inside a dark page.
   if (!IS_TOP) {
     const h = location.hostname || "";
     if (/(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|googletagmanager\.com|google-analytics\.com|googleadservices\.com|criteo\.(?:com|net)|taboola\.com|outbrain\.com|hotjar\.com|clarity\.ms|facebook\.net|connect\.facebook\.com|tiktokw\.us|adjust\.com|appsflyer\.com|scorecardresearch\.com|quantserve\.com)$/i.test(h)) {
       return;
     }
-    try {
-      const fe = window.frameElement;
-      if (fe && (fe.hidden || fe.getAttribute("aria-hidden") === "true" || fe.style.display === "none" || fe.style.visibility === "hidden")) {
-        return;
-      }
-    } catch { /* cross-origin frameElement */ }
   }
 
   const FAST_KEY = "vespera_fast_v4";
@@ -93,7 +89,7 @@ html[data-vsp-crisp="1"] body{
 html[data-vsp="smart"] ::selection,html[data-vsp="oled"] ::selection,html[data-vsp="palette"] ::selection{
   background-color:rgba(88,154,230,.32);color:#eef1f6;
 }
-html[data-vsp="smart"] ::placeholder,html[data-vsp="oled"] ::placeholder,html[data-vsp="palette"] ::placeholder{
+html[data-vsp="smart"] :is(input,textarea):not(#_vsp1#_vsp2#_vsp3)::placeholder,html[data-vsp="oled"] :is(input,textarea):not(#_vsp1#_vsp2#_vsp3)::placeholder,html[data-vsp="palette"] :is(input,textarea):not(#_vsp1#_vsp2#_vsp3)::placeholder{
   color:var(--vsp-muted,#9ca3b0)!important;opacity:.88;
 }
 /* Gentle anti-glare photo softening (bitmap <img> only, 0 filter on text -> 100% ClearType!) */
@@ -113,6 +109,14 @@ html[data-vsp="oled"] img[data-v-img="rewritten"]{
 html[data-vsp="smart"] img[data-v-img="inv"],
 html[data-vsp="oled"] img[data-v-img="inv"]{
   filter:invert(.83) hue-rotate(180deg)!important;
+}
+/* CSS-background raster wordmarks (white plate PNG/WebP painted via background-image) */
+html[data-vsp="smart"] :is([data-v-fbl="1"]):not(#_vsp1#_vsp2#_vsp3),
+html[data-vsp="oled"] :is([data-v-fbl="1"]):not(#_vsp1#_vsp2#_vsp3){
+  filter:invert(var(--vsp-inv,.86)) hue-rotate(180deg)!important;
+}
+html[data-vsp="palette"] [data-v-fbl="1"]{
+  filter:invert(var(--vsp-inv,.86)) hue-rotate(180deg)!important;
 }
 /* Zero-JS SVG default fill inheritance (covers <svg><use href="#sprite"> too) */
 :where(html[data-vsp="smart"],html[data-vsp="oled"]) :where(svg:not([fill])){
@@ -173,6 +177,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let guardSeq = 0;
   let guardDirty = false;
   let lastGuardKey = "";
+
+  // Element-level SVG background-icon recolor (mask-image sprites, inline background-image icons)
+  const iconGuardMap = new Map();        // abs url -> { id, url, uri, uriKey, inflight }
+  let iconGuardSeq = 0;
+  let lastInvalidate = 0;
 
   // Strict Read->Write viewport audit state (NO 15,000-node IntersectionObserver!)
   let auditedEls = new WeakSet();
@@ -565,7 +574,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (svgCssCache.has(ck) || svgPending.has(ck)) continue;
       svgPending.add(ck);
       try {
-        chrome.runtime.sendMessage({ type: "REWRITE_SVG", url: item.url, settings: effective }, (res) => {
+        chrome.runtime.sendMessage({ type: "REWRITE_SVG", url: item.url, settings: effective, asBg: true }, (res) => {
           svgPending.delete(ck);
           const uri = (!chrome.runtime.lastError && res && res.ok) ? (res.dataUri || null) : null;
           if (svgCssCache.size > 140) svgCssCache.clear();
@@ -788,6 +797,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
     if (document.body) {
       scanInlineAttrs(document.body);
+      invalidateAudit(400);
       scheduleViewportAudit(25, document.body, false);
     }
   }
@@ -888,17 +898,67 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   // ---------- Batched Guard Stylesheet (NEVER writes inside a read loop!) ----------
 
-  function internGuard(bg, role, bgImg, fg, bd, pseudo = false, shadow = "", fill = "", bdMask = 15) {
+  function internGuard(bg, role, bgImg, fg, bd, pseudo = false, shadow = "", fill = "", bdMask = 15, bgRaw = "") {
     const bm = bd ? (bdMask || 15) : 0;
-    const sig = `${bg || ""}\x1f${role || "bg"}\x1f${bgImg || ""}\x1f${fg || ""}\x1f${bd || ""}\x1f${bm}\x1f${pseudo ? 1 : 0}\x1f${shadow || ""}\x1f${fill || ""}`;
+    const sig = `${bg || ""}\x1f${role || "bg"}\x1f${bgImg || ""}\x1f${fg || ""}\x1f${bd || ""}\x1f${bm}\x1f${pseudo ? 1 : 0}\x1f${shadow || ""}\x1f${fill || ""}\x1f${bgRaw || ""}`;
     let entry = guardMap.get(sig);
     if (!entry) {
-      if (guardMap.size >= 900) return "";
-      entry = { id: `v${++guardSeq}`, bg, role: role || "bg", bgImg, fg, bd, bdMask: bm, pseudo, shadow, fill };
+      if (guardMap.size >= 1600) return "";
+      entry = { id: `v${++guardSeq}`, bg, role: role || "bg", bgImg, fg, bd, bdMask: bm, pseudo, shadow, fill, bgRaw };
       guardMap.set(sig, entry);
       guardDirty = true;
     }
     return entry.id;
+  }
+
+  // Rewrites a page SVG icon into the current fg palette (off-thread via background.js, shared cache)
+  function requestIconGuard(g) {
+    const key = `${g.url}|${tokens.fgHex}`;
+    if (g.uriKey === key) return;
+    const hit = svgCssCache.get(key);
+    if (hit !== undefined) {
+      g.uri = hit || "";
+      g.uriKey = key;
+      if (hit) guardDirty = true;
+      return;
+    }
+    if (g.inflight === key) return;
+    g.inflight = key;
+    try {
+      chrome.runtime.sendMessage({ type: "REWRITE_SVG", url: g.url, settings: effective, asBg: true, protectLight: true }, (res) => {
+        if (g.inflight !== key) return;
+        g.inflight = "";
+        const uri = (!chrome.runtime.lastError && res && res.ok) ? (res.dataUri || null) : null;
+        if (svgCssCache.size > 140) svgCssCache.clear();
+        svgCssCache.set(key, uri);
+        // Palette may have changed while the icon was in flight -> ignore stale result
+        if (!engineActive || !uri || key !== `${g.url}|${tokens.fgHex}`) return;
+        g.uri = uri;
+        g.uriKey = key;
+        guardDirty = true;
+        flushGuardSheets();
+      });
+    } catch { g.inflight = ""; }
+  }
+
+  function internIconGuard(url) {
+    let g = iconGuardMap.get(url);
+    if (!g) {
+      if (iconGuardMap.size >= 160) return "";
+      g = { id: `i${++iconGuardSeq}`, url, uri: "", uriKey: "", inflight: "" };
+      iconGuardMap.set(url, g);
+    }
+    requestIconGuard(g);
+    return g.id;
+  }
+
+  function cssUrlOf(val) {
+    if (!val || val === "none") return "";
+    const m = /url\(\s*(?:(["'])([^]*?)\1|([^)\s]+))\s*\)/i.exec(val);
+    if (!m) return "";
+    if (m[2] != null) return m[2].trim();
+    const bare = m[3] || "";
+    return bare.startsWith('"') || bare.startsWith("'") ? "" : bare.trim();
   }
 
   function buildGuardCss(forShadow) {
@@ -914,9 +974,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         const ng = E.transformGradient(e.bgImg, e.role, globalVars, null, tokens, location.href);
         if (ng) d.push(`background-image:${ng}!important`);
       }
+      if (e.bgRaw) {
+        d.push(`background-image:${e.bgRaw}!important`);
+      }
       if (e.fg) {
         const nf = e.fg.charCodeAt(0) === 33 ? e.fg.slice(1) : E.transformColor(e.fg, "fg", tokens, false);
-        if (nf) d.push(`color:${nf}!important;-webkit-text-fill-color:${nf}!important`);
+        // `-webkit-text-fill-color` INHERITS and beats a child's own `color`. Writing it on every
+        // guarded container turned white button labels on saturated red/orange brand bars gray
+        // (2.88:1). Stylesheet fills are already rewritten in engine.js, and inline `!important`
+        // fills are escalated per-element in `__inlFg`, so the guard rule only owns `color`.
+        if (nf) d.push(`color:${nf}!important`);
       }
       if (e.bd) {
         const nd = E.transformColor(e.bd, "border", tokens, false);
@@ -951,7 +1018,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           : `html[data-vsp="smart"] :is([data-v-inl="${e.id}"],[data-v-fb="${e.id}"])${boost},html[data-vsp="oled"] :is([data-v-inl="${e.id}"],[data-v-fb="${e.id}"])${boost}{${body};}`);
       }
     }
-    return out.join("\n");
+    for (const g of iconGuardMap.values()) {
+      if (!g.uri || g.uriKey !== `${g.url}|${tokens.fgHex}`) continue;
+      const body = `background-image:url("${g.uri}")!important`;
+      out.push(forShadow
+        ? `[data-v-fbi="${g.id}"]${boost}{${body};}`
+        : `html[data-vsp="smart"] [data-v-fbi="${g.id}"]${boost},html[data-vsp="oled"] [data-v-fbi="${g.id}"]${boost}{${body};}`);
+    }
+    // Layered `!important` outranks every unlayered page `!important` (and later layers),
+    // so Tailwind/@layer themes can't repaint our text back to dark ink.
+    return out.length ? `@layer vsp-guard{${out.join("\n")}}` : "";
   }
 
   function flushGuardSheets() {
@@ -975,6 +1051,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function checkInlineEl(el, writes) {
     if (!el || el.nodeType !== 1 || el instanceof SVGElement) return;
     let rawBg = "", rawBgImg = "", rawFg = "", rawBd = "";
+    let textFillFix = false;
     const role = (el === document.documentElement || el === document.body) ? "bg-canvas" : "bg";
 
     if (el.hasAttribute("bgcolor")) {
@@ -1015,6 +1092,14 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           const r = E.resolveVars(fg, globalVars, null);
           if (E.transformColor(r, "fg", tokens, false)) rawFg = r;
         }
+        const tf = st.getPropertyValue("-webkit-text-fill-color").trim();
+        if (tf) {
+          const r = E.resolveVars(tf, globalVars, null);
+          if (E.transformColor(r, "fg", tokens, false)) {
+            if (!rawFg) rawFg = r;
+            textFillFix = true;
+          }
+        }
         const bd = st.getPropertyValue("border-color").trim() || E.extractShorthandColor(E.resolveVars(st.getPropertyValue("border").trim(), globalVars, null));
         if (bd) {
           const r = E.resolveVars(bd, globalVars, null);
@@ -1028,7 +1113,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         const nb = E.transformColor(rawBg, role, tokens, false);
         if (nb) writes.push(el, "__inlBg", nb);
       }
-      if (rawFg && el.style && el.style.getPropertyPriority("color") === "important") {
+      if (rawFg && (textFillFix || (el.style && el.style.getPropertyPriority("color") === "important"))) {
         const nf = E.transformColor(rawFg, "fg", tokens, false);
         if (nf) writes.push(el, "__inlFg", nf);
       }
@@ -1048,7 +1133,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         el.style.setProperty("background-color", val, "important");
       } else if (attr === "__inlFg") {
         if (!el.hasAttribute("data-v-ofg")) el.setAttribute("data-v-ofg", el.style.getPropertyValue("color"));
+        if (!el.hasAttribute("data-v-ofgf")) el.setAttribute("data-v-ofgf", el.style.getPropertyValue("-webkit-text-fill-color"));
         el.style.setProperty("color", val, "important");
+        el.style.setProperty("-webkit-text-fill-color", val, "important");
+      } else if (attr.startsWith("__style:")) {
+        el.style.setProperty(attr.slice(8), val);
       } else if (val === null) {
         el.removeAttribute(attr);
       } else if (el.getAttribute(attr) !== val) {
@@ -1109,7 +1198,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function collectInlineSvgWrites(svg, rect, svgWrites, writes) {
     const wA = parseFloat(svg.getAttribute("width") || "0") || (rect ? rect.width : 0);
     const hA = parseFloat(svg.getAttribute("height") || "0") || (rect ? rect.height : 0);
-    const smallCtrl = wA >= 10 && wA <= 28 && hA >= 10 && hA <= 28 && Math.abs(wA - hA) <= 4;
+    // `smallCtrl` gates the checkbox/radio-only `white fill -> well` rule. It must NEVER be
+    // inferred from size alone: a 21x20 white send-arrow icon is not a checkbox, and flipping
+    // its white ink to `#212223` makes it invisible on a dark page.
+    const controlCtx = Boolean(svg.closest && svg.closest(
+      'input,label,[role="checkbox"],[role="radio"],[class*="checkbox" i],[class*="radio" i],[class*="check-box" i]'
+    ));
+    const smallCtrl = controlCtx && wA >= 10 && wA <= 28 && hA >= 10 && hA <= 28 && Math.abs(wA - hA) <= 4;
 
     const inspectSvgNode = (n) => {
       if (n.tagName === "style" || n.tagName === "STYLE") {
@@ -1144,7 +1239,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         }
       }
       for (const [attr, okey] of [["fill", "data-v-ofill"], ["stroke", "data-v-ostroke"], ["stop-color", "data-v-ostop"]]) {
-        const raw = n.getAttribute(okey) ?? n.getAttribute(attr);
+        const attrVal = n.getAttribute(attr);
+        const storedOrig = n.getAttribute(okey);
+        if (storedOrig !== null) {
+          // A framework re-render (Vue/React) can restore its own value after our rewrite.
+          // Detect it and treat the fresh value as the new source of truth instead of
+          // re-applying a mapping that was computed from the stale original.
+          const expect = E.mapSvgColor(storedOrig, attr, smallCtrl, tokens) || storedOrig;
+          if (attrVal !== expect) n.removeAttribute(okey);
+        }
+        const raw = n.getAttribute(okey) ?? attrVal;
         if (!raw) continue;
         const mapped = E.mapSvgColor(raw, attr, smallCtrl, tokens);
         if (mapped && n.getAttribute(attr) !== mapped) {
@@ -1207,6 +1311,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }, delay);
   }
 
+  // A late stylesheet can repaint a page after its first audit -> invalidate the "already clean"
+  // marks (throttled) so the next pass re-checks backgrounds, borders and pseudo overlays too.
+  function invalidateAudit(minGap = 350) {
+    const t = performance.now();
+    if (t - lastInvalidate < minGap) return false;
+    lastInvalidate = t;
+    auditedEls = new WeakSet();
+    return true;
+  }
+
   function runAuditSlice() {
     auditRaf = 0;
     if (!engineActive || auditQueue.length === 0) {
@@ -1241,12 +1355,17 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       }
 
       if (el instanceof SVGElement) {
-        if (tag.toLowerCase() === "svg" && !auditedEls.has(el)) {
+        if (tag.toLowerCase() === "svg" && (!auditedEls.has(el) || el.hasAttribute("data-v-svg"))) {
           const r = el.getBoundingClientRect();
           if (r.bottom >= -200 && r.top <= vh + 200) {
             auditedEls.add(el);
-      checked++;
+            const svgBefore = svgWrites.length;
+            checked++;
             collectInlineSvgWrites(el, r, svgWrites, writes);
+            // Re-verify on later passes only where we actually rewrote something
+            if (svgWrites.length > svgBefore && el.getAttribute("data-v-svg") !== "1") {
+              writes.push(el, "data-v-svg", "1");
+            }
           }
         }
         continue;
@@ -1268,10 +1387,14 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         auditQueue.push(kids[i]);
       }
 
-      if (auditedEls.has(el)) continue;
+      // Layout-heavy nodes are audited once (cheap). Text & icon carriers are re-verified on
+      // every pass so late-loading CSS-in-JS / SPA theme swaps can never leave dark ink on dark.
+      const seen = auditedEls.has(el);
+      const textish = FORM_TAGS.has(tag) || tag === "I" || !el.firstElementChild || hasDirectText(el);
+      if (seen && !textish) continue;
       if (rect && rect.width <= 0 && rect.height <= 0) continue;
 
-      auditedEls.add(el);
+      if (!seen) auditedEls.add(el);
       checked++;
 
       let cs;
@@ -1289,11 +1412,65 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           const id = internGuard(cs.backgroundColor, "fg", "", "", "", false);
           if (id) writes.push(el, "data-v-fb", id);
         }
-        continue;
+      }
+
+      // SVG background icons AND CSS wordmark logos (`mask + background-image: url(logo.svg)`).
+      // Icons are <=96px; logos stay up to 360px wide because they paint an SVG whose ink is dark.
+      if (w >= 8 && h >= 8) {
+        const bgiU = cs.backgroundImage;
+        if (bgiU && bgiU !== "none" && !/gradient\(/i.test(bgiU)) {
+          const bigPlate = isRootContainer || (rect && rect.width * rect.height > (window.innerWidth || 1280) * (window.innerHeight || 800) * 0.5);
+          const iconSized = w <= 96 && h <= 96;
+          const wordmark = h >= 8 && h <= 96 && w >= 24 && w <= 360 && w * h <= 360 * 96 &&
+            (hasMask || w >= h * 1.6 || Boolean(el.closest && el.closest("header,nav,[class*=\"logo\" i],[id*=\"logo\" i]")));
+          if (/data:image\/svg\+xml/i.test(bgiU)) {
+            if (iconSized || wordmark || bigPlate) {
+              const nextSvg = E.rewriteInlineSvgDataUri(bgiU, tokens, bigPlate, !bigPlate);
+              if (nextSvg) {
+                const iid = internGuard("", "bg", "", "", "", false, "", "", 15, nextSvg);
+                if (iid) writes.push(el, "data-v-fb", iid);
+              }
+            }
+          } else if (iconSized || wordmark) {
+            const u = cssUrlOf(bgiU);
+            if (u && /\.svg(?:$|[?#])/i.test(u)) {
+              const abs = E.resolveUrl(u, location.href);
+              if (/^https?:\/\//i.test(abs)) {
+                const iid = internIconGuard(abs);
+                if (iid) writes.push(el, "data-v-fbi", iid);
+              }
+            } else if (wordmark && u && /\.(?:png|webp|jpe?g|avif)(?:$|[?#])/i.test(u) &&
+              el.children.length === 0 &&
+              Boolean(el.closest && el.closest('[class*="logo" i],[id*="logo" i],[class*="brand" i],[id*="brand" i]'))) {
+              // CSS-background raster wordmark on a white plate (Tureng-style `h1` logo sprites).
+              // Restricted to wordmark geometry + a real logo container: emoji sprites and
+              // avatars live at icon sizes and must never be tone-flipped.
+              if (el.getAttribute("data-v-fbl") !== "1") {
+                let anc = el.parentElement, plate = null;
+                for (let ai = 0; ai < 6 && anc; ai++) {
+                  let acs;
+                  try { acs = getComputedStyle(anc); } catch { break; }
+                  const ac = E.parseColor(acs.backgroundColor);
+                  if (ac && ac.a >= 0.5) { plate = ac; break; }
+                  anc = anc.parentElement;
+                }
+                if (plate) {
+                  const pl = 0.2126 * plate.r + 0.7152 * plate.g + 0.0722 * plate.b;
+                  const k = Math.min(0.92, Math.max(0.72, 1 - pl / 255));
+                  writes.push(el, "__style:--vsp-inv", k.toFixed(3));
+                }
+                writes.push(el, "data-v-fbl", "1");
+              }
+            }
+          }
+        }
       }
 
       let fbBg = "", fbBgImg = "", fbFg = "", fbBd = "", fbBdMask = 0, fbShadow = "";
+      let textFillInk = "";
       const bgStr = cs.backgroundColor;
+      const bgImg = cs.backgroundImage;
+      if (!seen && !hasMask) {
       if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent") {
         const bc = E.parseColor(bgStr);
         if (bc && bc.a >= 0.16) {
@@ -1339,7 +1516,6 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         }
       }
 
-      const bgImg = cs.backgroundImage;
       if (bgImg && bgImg !== "none" && !bgImg.includes("url(") && bgImg.includes("gradient(")) {
         if (E.transformGradient(bgImg, "bg", globalVars, null, tokens, location.href)) {
           fbBgImg = bgImg;
@@ -1351,7 +1527,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         for (const [pseudo, attr] of [["::before", "data-v-fbb"], ["::after", "data-v-fba"]]) {
           const ps = getComputedStyle(el, pseudo);
           if (!ps || !ps.content || ps.content === "none" || ps.content === "normal") continue;
-          let pBg = "", pFg = "", pBd = "";
+          let pBg = "", pFg = "", pBd = "", pImg = "";
           const pc = E.parseColor(ps.backgroundColor);
           if (pc && pc.a >= 0.2 && E.rgbToOklab(pc.r, pc.g, pc.b)[0] >= 0.64) {
             const pw = parseFloat(ps.width) || w;
@@ -1372,17 +1548,29 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               pFg = ps.color;
             }
           }
-          if (pBg || pFg || pBd) {
-            const pid = internGuard(pBg, "bg", "", pFg, pBd, true);
+          // Dark inline-SVG data-URI icon painted by the pseudo element (very common in CSS-in-JS headers)
+          const pbi = ps.backgroundImage;
+          if (pbi && pbi !== "none" && /data:image\/svg\+xml/i.test(pbi)) {
+            const pw2 = parseFloat(ps.width), ph2 = parseFloat(ps.height);
+            const nextPbi = E.rewriteInlineSvgDataUri(pbi, tokens, !(pw2 <= 64 && ph2 <= 64), pw2 <= 64 && ph2 <= 64);
+            if (nextPbi) pImg = nextPbi;
+          }
+          if (pBg || pFg || pBd || pImg) {
+            const pid = internGuard(pBg, "bg", "", pFg, pBd, true, "", "", 15, pImg);
             if (pid) writes.push(el, attr, pid);
           }
         }
       }
+      } // end layout-only audit (first visit)
 
       // 3. Direct text & icon-carrier contrast invariant (handles dark-on-dark, white-on-white, AND light-on-bright-orange/yellow brand bars!)
       const isIconCarrier = tag === "I" || (el.childElementCount === 0 && w <= 42 && h <= 42);
       if (hasDirectText(el) || FORM_TAGS.has(tag) || isIconCarrier) {
         const rawFgCol = (cs.webkitTextFillColor && cs.webkitTextFillColor !== cs.color) ? cs.webkitTextFillColor : cs.color;
+        // The page actually paints with `-webkit-text-fill-color` (chat widgets, design systems).
+        // If its stylesheet is unreachable (opaque/unfetched), the guard's `color` cannot win:
+        // this flag forces the per-element inline escalation that owns both properties.
+        if (rawFgCol && rawFgCol !== cs.color) textFillInk = rawFgCol;
         const fc = E.parseColor(rawFgCol);
         if (fc && fc.a >= 0.12) {
           const fL = E.rgbToOklab(fc.r, fc.g, fc.b)[0];
@@ -1420,6 +1608,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               const ancRole = (effAnc === document.body || effAnc.id === "app" || effAnc.id === "__next" || effAnc.id === "__nuxt" || effAnc.id === "root") ? "bg-canvas" : "bg";
               const aid = internGuard(effBgStr, ancRole, "", "", "", false);
               if (aid) writes.push(effAnc, "data-v-fb", aid);
+            } else if (effAnc && effAnc !== el && effC >= 0.08 && effL < 0.58 && (fL - effL) < 0.34) {
+              // Tinted light ink on a saturated mid-dark brand surface (salmon "IDIOM" label on a red card:
+              // 2.6:1) -> pure white. Already-white labels have fL-effL ~0.48 and are left untouched.
+              fbFg = "!#ffffff";
             }
           }
         }
@@ -1427,14 +1619,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
       if (fbBg || fbBgImg || fbFg || fbBd || fbShadow) {
         const rRole = (isRootContainer || el.id === "app" || el.id === "__next" || el.id === "__nuxt" || el.id === "root") ? "bg-canvas" : "bg";
-        // Inline `style="... !important"` and `@layer { ... !important }` beat unlayered stylesheet `!important` -> escalate directly & restore cleanly on toggle-off
-        const prevFb = el.getAttribute("data-v-fb");
+        // Inline `style="... !important"` and `@layer { ... !important }` beat unlayered stylesheet `!important` -> escalate directly & restore cleanly on toggle-off.
+        // Never escalate merely because the guard id is unchanged: inherited `-webkit-text-fill-color`
+        // on a container overrides a child's own white `color` (red login pill: 2.88:1).
         const gid = internGuard(fbBg, rRole, fbBgImg, fbFg, fbBd, false, fbShadow, "", fbBdMask || 15);
-        if (fbBg && ((el.style && el.style.getPropertyPriority("background-color") === "important") || (prevFb && prevFb === gid))) {
+        if (fbBg && el.style && el.style.getPropertyPriority("background-color") === "important") {
           const nb = E.transformColor(fbBg, rRole, tokens, false);
           if (nb) writes.push(el, "__inlBg", nb);
         }
-        if (fbFg && ((el.style && el.style.getPropertyPriority("color") === "important") || (prevFb && prevFb === gid))) {
+        if (fbFg && (textFillInk || (el.style && (el.style.getPropertyPriority("color") === "important" ||
+          el.style.getPropertyPriority("-webkit-text-fill-color") === "important")))) {
           const nf = fbFg.charCodeAt(0) === 33 ? fbFg.slice(1) : E.transformColor(fbFg, "fg", tokens, false);
           if (nf) writes.push(el, "__inlFg", nf);
         }
@@ -1536,10 +1730,18 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
     const r = img.getBoundingClientRect();
     const isIcon = r.width >= 10 && r.width <= 46 && r.height >= 10 && r.height <= 46;
-    const isWordmark = r.height >= 10 && r.height <= 62 && r.width >= 20 && r.width <= 320 &&
+    const isWordmark = r.height >= 10 && r.height <= 96 && r.width >= 20 && r.width <= 320 &&
       (r.width >= r.height * 1.65 || Boolean(img.closest && img.closest('header,nav,footer,[class*="logo" i],[id*="logo" i]')));
     if (!isIcon && !isWordmark) return;
     if (effectiveParentBgL(img.parentElement) >= 0.56) return;
+
+    // White-plate tone flip is DESTRUCTIVE for imagery: only allow it on a genuinely
+    // horizontal wordmark, or on a square logo that sits in an explicit logo container.
+    // Channel avatars, emoji sprites and product icons are square -> never flipped.
+    const inLogoBox = Boolean(img.closest && img.closest('[class*="logo" i],[id*="logo" i],[class*="brand" i],[id*="brand" i]')) ||
+      /logo|brand|wordmark/i.test(img.getAttribute("alt") || "") || /logo|brand|wordmark/i.test(origSrc);
+    const plateAllowed = r.width >= 40 && !/favicon|\/ico\/|sprite/i.test(origSrc) &&
+      (r.width >= r.height * 1.5 || inLogoBox);
 
     // Same-origin or data: PNG fast path (zero IPC)
     if (origSrc.startsWith("data:") || (!img.hasAttribute("data-v-orig-src") && origSrc.startsWith(location.origin))) {
@@ -1555,10 +1757,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         localCtx.clearRect(0, 0, w, h);
         localCtx.drawImage(img, 0, 0, w, h);
         const idata = localCtx.getImageData(0, 0, w, h);
-        const uri = E.rewriteCutoutRgbaPixels(idata.data, w, h, tokens)
-          ? (localCtx.putImageData(idata, 0, 0), localCanvas.toDataURL("image/png"))
-          : null;
-        applyImgRewrite(img, origSrc, uri);
+        const changed = E.rewriteCutoutRgbaPixels(idata.data, w, h, tokens);
+        if (changed) {
+          localCtx.putImageData(idata, 0, 0);
+          applyImgRewrite(img, origSrc, localCanvas.toDataURL("image/png"));
+        } else if (plateAllowed && E.isOpaqueWhitePlate(idata.data, w, h)) {
+          applyImgRewrite(img, origSrc, "!inv");
+        }
         return;
       } catch { /* fall through to off-thread SW */ }
     }
@@ -1575,7 +1780,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     try {
       chrome.runtime.sendMessage({ type: "REWRITE_IMG", url: abs, settings: effective }, (res) => {
         mediaActive--;
-        const uri = (!chrome.runtime.lastError && res && res.ok) ? (res.dataUri || null) : null;
+        const uri = (!chrome.runtime.lastError && res && res.ok) ? (res.dataUri === "!inv" ? (plateAllowed ? "!inv" : null) : (res.dataUri || null)) : null;
         if (imgResultCache.size > 120) imgResultCache.clear();
         imgResultCache.set(ck, uri);
         applyImgRewrite(img, origSrc, uri);
@@ -1587,6 +1792,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function applyImgRewrite(img, origSrc, dataUri) {
     if (!engineActive || !img.isConnected) return;
     img.setAttribute("data-v-img-key", tokens.fgHex);
+    if (dataUri === "!inv") {
+      if (!img.hasAttribute("data-v-orig-src")) img.setAttribute("data-v-orig-src", origSrc);
+      if (img.getAttribute("data-v-img") !== "inv") img.setAttribute("data-v-img", "inv");
+      return;
+    }
     if (!dataUri) return;
     if (!img.hasAttribute("data-v-orig-src")) img.setAttribute("data-v-orig-src", origSrc);
     img.setAttribute("data-v-img", "rewritten");
@@ -1749,7 +1959,6 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function checkNativeDark() {
     const root = document.documentElement;
     if (!root || !document.body) return false;
-    if (!IS_TOP && window.innerWidth <= 10 && window.innerHeight <= 10) return true;
 
     const prevMode = root.getAttribute("data-vsp");
     const savedAdopted = SUPPORTS_ADOPTED ? document.adoptedStyleSheets.slice() : null;
@@ -1836,6 +2045,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       } else if (metaDarkOnly || hasExplicitDarkMarker(root) || hasExplicitDarkMarker(document.body)) {
         isDark = true;
       }
+
+      // Inside an embedded frame the surface vote is unreliable (skeletons, empty modals,
+      // transparent bodies). Only an EXPLICIT `dark` declaration may auto-skip a sub-frame.
+      if (isDark && !IS_TOP && !metaDarkOnly &&
+        !hasExplicitDarkMarker(root) && !hasExplicitDarkMarker(document.body)) {
+        isDark = false;
+      }
     } catch {
       isDark = false;
     }
@@ -1871,13 +2087,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   function clearDomMarks(scope) {
     if (!scope || !scope.querySelectorAll) return;
-    const marked = scope.querySelectorAll("[data-v-inl],[data-v-fb],[data-v-fbb],[data-v-fba],[data-v-img],[data-v-img-key]");
+    const marked = scope.querySelectorAll("[data-v-inl],[data-v-fb],[data-v-fbb],[data-v-fba],[data-v-fbi],[data-v-fbl],[data-v-img],[data-v-img-key]");
     for (let i = 0; i < marked.length; i++) {
       const m = marked[i];
       m.removeAttribute("data-v-inl");
       m.removeAttribute("data-v-fb");
       m.removeAttribute("data-v-fbb");
       m.removeAttribute("data-v-fba");
+      m.removeAttribute("data-v-fbi");
+      if (m.hasAttribute("data-v-fbl")) m.style.removeProperty("--vsp-inv");
+      m.removeAttribute("data-v-fbl");
       m.removeAttribute("data-v-img");
       m.removeAttribute("data-v-img-key");
     }
@@ -1901,7 +2120,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         }
       }
     }
-    const inlPatched = scope.querySelectorAll("[data-v-obg],[data-v-ofg]");
+    const svgRoots = scope.querySelectorAll("[data-v-svg]");
+    for (let i = 0; i < svgRoots.length; i++) svgRoots[i].removeAttribute("data-v-svg");
+    const inlPatched = scope.querySelectorAll("[data-v-obg],[data-v-ofg],[data-v-ofgf]");
     for (let i = 0; i < inlPatched.length; i++) {
       const n = inlPatched[i];
       if (n.hasAttribute("data-v-obg")) {
@@ -1915,6 +2136,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         if (ov) n.style.setProperty("color", ov, "important");
         else n.style.removeProperty("color");
         n.removeAttribute("data-v-ofg");
+      }
+      if (n.hasAttribute("data-v-ofgf")) {
+        const ovf = n.getAttribute("data-v-ofgf");
+        if (ovf) n.style.setProperty("-webkit-text-fill-color", ovf, "important");
+        else n.style.removeProperty("-webkit-text-fill-color");
+        n.removeAttribute("data-v-ofgf");
       }
     }
   }
@@ -1971,7 +2198,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     r.style.setProperty("--vsp-fg", tokens.fgPrimary);
     r.style.setProperty("--vsp-muted", tokens.fgMuted);
 
-    r.setAttribute("data-vsp-dim", effective.dimImages !== false ? "1" : "0");
+    r.setAttribute("data-vsp-dim", effective.dimImages === true ? "1" : "0");
     r.setAttribute("data-vsp-media", effective.protectMedia ? "1" : "0");
     r.setAttribute("data-vsp-canvas", effective.protectCanvas ? "1" : "0");
     if (effective.crispFonts) r.setAttribute("data-vsp-crisp", "1");
@@ -2072,6 +2299,14 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         enqueueVisibleRoots(document.body, true);
       }
     }, 1300);
+    // Two late rescue passes for slow CDN CSS / lazy sections (bounded, never polls)
+    for (const delay of [3200, 8000]) {
+      setTimeout(() => {
+        if (!engineActive || !document.body) return;
+        if (hasCssInJsChanges()) syncStylesheets();
+        enqueueVisibleRoots(document.body, true);
+      }, delay);
+    }
   }
 
   function toggleSite() {

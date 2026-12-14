@@ -1,9 +1,12 @@
-// engine.js — Vespera v4.0 Pure-JS OKLCH Perceptual Color & O(N) CSS Diff Engine
+// engine.js — Vespera v4.4 Pure-JS OKLCH Perceptual Color & O(N) CSS Diff Engine
 // Shared by background.js (Service Worker via importScripts) and content.js (no DOM deps)
 ((root) => {
   "use strict";
 
-  const SCHEMA_VERSION = 7;
+  // v8: photo softening became opt-in (per-image filter layers cost real scroll FPS).
+  // v7 profiles migrate their other settings intact but dimImages flips off once;
+  // the popup checkbox turns it back on and v8+ profiles keep that explicit choice.
+  const SCHEMA_VERSION = 8;
 
   const DEFAULTS = Object.freeze({
     schemaVersion: SCHEMA_VERSION,
@@ -15,7 +18,7 @@
       bgTone: 0,         // -15 .. +15
       fgTone: 82,        // 70 .. 94 (%)
       warmth: 6,         // 0 .. 35 (%)
-      dimImages: true,
+      dimImages: false,
       crispFonts: false,
       protectMedia: true,
       protectCanvas: false
@@ -785,11 +788,21 @@
     }
   }
 
-  const CSS_URL_GLOBAL_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+  // URL values may legally contain apostrophes inside data: URIs (`xmlns='...'`) and even parens
+  // inside quoted strings, so a char class can never delimit them. Match by the closing quote.
+  const CSS_URL_GLOBAL_RE = /url\(\s*(?:(["'])([^]*?)\1|([^)\s]+))\s*\)/gi;
+
+  function cssUrlOfMatch(m) {
+    if (!m) return "";
+    if (m[2] != null) return m[2];
+    const bare = m[3] || "";
+    return bare.startsWith('"') || bare.startsWith("'") ? "" : bare;
+  }
 
   function resolveCssUrls(val, baseHref) {
     if (!baseHref || !val || !val.includes("url(")) return val;
-    return val.replace(CSS_URL_GLOBAL_RE, (full, q, u) => {
+    return val.replace(CSS_URL_GLOBAL_RE, (full, q, quoted, bare) => {
+      const u = cssUrlOfMatch([full, q, quoted, bare]);
       const t = u.trim();
       if (!t || t.startsWith("data:") || t.startsWith("blob:") || t.startsWith("#") || /^https?:\/\//i.test(t)) {
         return full;
@@ -804,7 +817,7 @@
   const SVG_ATTR_RE = /\b(fill|stroke|stop-color)\s*=\s*(['"])([^'"]+)\2/gi;
   const SVG_CSS_RE = /\b(fill|stroke|stop-color)\s*:\s*([^;}"']+)/gi;
 
-  function mapSvgColor(rawVal, prop, isSmallCtrl, tokens) {
+  function mapSvgColor(rawVal, prop, isSmallCtrl, tokens, asBg = false) {
     if (!rawVal) return null;
     const v = rawVal.trim();
     if (!v || v === "none" || v === "currentColor" || v.startsWith("url(") || v.startsWith("var(")) return null;
@@ -813,6 +826,12 @@
     const [L, oa, ob] = rgbToOklab(c.r, c.g, c.b);
     const C = Math.hypot(oa, ob);
 
+    // CSS-background SVGs: neutral white plates / pale separators become dark surfaces
+    // (an <img> logo keeps its white artwork untouched — only background assets invert).
+    if (asBg && C < 0.03) {
+      if (L > 0.90) return tokens.wellHex;
+      if (L > 0.62) return tokens.borderHex;
+    }
     // Dark & mid-dark neutral monochrome strokes/fills (#000 .. #757575, incl. #0a0a0a, #0f172a, #484848, #666)
     if (C < 0.048 && L < 0.56) {
       return L < 0.40 ? tokens.fgHex : tokens.fgMutedHex;
@@ -842,7 +861,7 @@
     return w >= 10 && w <= 28 && h >= 10 && h <= 28 && Math.abs(w - h) <= 4 && /<(?:rect|circle)\b/i.test(svgXml);
   }
 
-  function rewriteSvgXml(rawSvg, tokens) {
+  function rewriteSvgXml(rawSvg, tokens, asBg = false, protectLight = false) {
     if (!rawSvg || rawSvg.length > 140_000) return null;
     const start = rawSvg.search(/<svg[\s>]/i);
     if (start === -1) return null;
@@ -851,14 +870,31 @@
     let xml = rawSvg.slice(start);
     const smallCtrl = isSmallControlSvg(xml);
 
+    // Pure light-ink artwork (a white wordmark / white icon) is already correct on a dark page.
+    // Toning it down would erase it, so leave those untouched.
+    if (protectLight) {
+      let lightNeutral = 0, darkNeutral = 0;
+      const countInk = (val) => {
+        const c = parseColor(val);
+        if (!c || c.a < 0.25) return;
+        const [L, oa, ob] = rgbToOklab(c.r, c.g, c.b);
+        if (Math.hypot(oa, ob) >= 0.045) return;
+        if (L > 0.90) lightNeutral++;
+        else if (L < 0.56) darkNeutral++;
+      };
+      xml.replace(SVG_ATTR_RE, (full, attr, q, val) => { countInk(val); return full; });
+      xml.replace(SVG_CSS_RE, (full, prop, val) => { countInk(val); return full; });
+      if (lightNeutral > 0 && darkNeutral === 0) return null;
+    }
+
     // Keep multi-layer payment/flag badges that carry a full 100% white plate (except tiny checkbox SVGs)
-    if (!smallCtrl && /<rect[^>]+width\s*=\s*['"]100%['"][^>]+fill\s*=\s*['"](?:#fff(?:fff)?|white)['"]/i.test(xml)) {
+    if (!asBg && !smallCtrl && /<rect[^>]+width\s*=\s*['"]100%['"][^>]+fill\s*=\s*['"](?:#fff(?:fff)?|white)['"]/i.test(xml)) {
       return null;
     }
 
     let changed = false;
     xml = xml.replace(SVG_ATTR_RE, (full, attr, q, val) => {
-      const next = mapSvgColor(val, attr.toLowerCase(), smallCtrl, tokens);
+      const next = mapSvgColor(val, attr.toLowerCase(), smallCtrl, tokens, asBg);
       if (!next) return full;
       changed = true;
       return `${attr}=${q}${next}${q}`;
@@ -866,7 +902,7 @@
     xml = xml.replace(SVG_CSS_RE, (full, prop, val) => {
       const bang = /\s*!important\s*$/i.test(val) ? " !important" : "";
       const clean = bang ? val.replace(/\s*!important\s*$/i, "") : val;
-      const next = mapSvgColor(clean, prop.toLowerCase(), smallCtrl, tokens);
+      const next = mapSvgColor(clean, prop.toLowerCase(), smallCtrl, tokens, asBg);
       if (!next) return full;
       changed = true;
       return `${prop}:${next}${bang}`;
@@ -874,17 +910,22 @@
 
     const open = xml.match(/^<svg\b[^>]*>/i);
     if (open && !/\bfill\s*=/i.test(open[0]) && /<(?:path|polygon|circle|rect|g|use)\b/i.test(xml)) {
-      xml = xml.replace(/^<svg\b/i, `<svg fill="${tokens.fgHex}"`);
+      xml = xml.replace(/^<svg\b/i, `<svg fill="${asBg ? tokens.wellHex : tokens.fgHex}"`);
       changed = true;
     }
 
     return changed ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}` : null;
   }
 
-  function rewriteInlineSvgDataUri(cssVal, tokens) {
+  function rewriteInlineSvgDataUri(cssVal, tokens, asBg = false, protectLight = false) {
     if (!cssVal || !/data:image\/svg\+xml/i.test(cssVal)) return null;
     let changed = false;
-    const out = cssVal.replace(/url\(\s*(['"]?)(data:image\/svg\+xml[^'")]+)\1\s*\)/gi, (full, q, uri) => {
+    // Quoted urls may contain inner XML apostrophes / parens -> match by the closing quote,
+    // never by a char class. Unquoted urls stop at the first whitespace or ')'.
+    const URL_RE = /url\(\s*(?:(["'])([^]*?)\1|([^)\s]+))\s*\)/gi;
+    const out = cssVal.replace(URL_RE, (full, q, quoted, bare) => {
+      const uri = quoted != null ? quoted : bare;
+      if (!uri || !/^data:image\/svg\+xml/i.test(uri)) return full;
       const comma = uri.indexOf(",");
       if (comma === -1) return full;
       const meta = uri.slice(0, comma).toLowerCase();
@@ -895,7 +936,7 @@
       } catch {
         return full;
       }
-      const next = rewriteSvgXml(xml, tokens);
+      const next = rewriteSvgXml(xml, tokens, asBg, protectLight);
       if (!next) return full;
       changed = true;
       return `url(${q || '"'}${next}${q || '"'})`;
@@ -945,6 +986,29 @@
         data[p + 2] = (fgB * scale + 0.5) | 0;
       }
     }
+    return true;
+  }
+
+  // Opaque "white plate" logo detection: white background + dark neutral wordmark,
+  // almost no chromatic pixels (product photos / colorful badges are rejected).
+  function isOpaqueWhitePlate(data, width, height) {
+    const total = width * height;
+    if (total < 256) return false;
+    let opaque = 0, white = 0, dark = 0, colored = 0;
+    for (let p = 0; p < data.length; p += 4) {
+      const a = data[p + 3];
+      if (a < 40) continue;
+      opaque++;
+      const [L, oa, ob] = rgbToOklab(data[p], data[p + 1], data[p + 2]);
+      const C = Math.hypot(oa, ob);
+      if (C < 0.045 && L > 0.84) white++;
+      else if (C < 0.06 && L < 0.42) dark++;
+      else if (C > 0.06) colored++;
+    }
+    if (opaque / total < 0.72) return false;
+    if (white / opaque < 0.50) return false;
+    if (colored / opaque > 0.20) return false;
+    if (dark / opaque < 0.015) return false;
     return true;
   }
 
@@ -1144,6 +1208,14 @@
       if (d !== 0) { out += raw.slice(idx); break; }
       const name = raw.slice(idx + 4, comma !== -1 ? comma : j - 1).trim();
       const fallback = comma !== -1 ? raw.slice(comma + 1, j - 1).trim() : "";
+      // Opacity/alpha vars are per-element utilities (`.link-opacity-10`, `--tw-bg-opacity`)
+      // and must NEVER be resolved from the page-wide var map: that fades every link at once.
+      if (!(localVars && localVars[name] !== undefined) && /(?:^|[-_])(?:opacity|alpha|a)$/i.test(name)) {
+        if (fallback) out += resolveVars(fallback, varMap, localVars, depth + 1);
+        else out += raw.slice(idx, j);
+        i = j;
+        continue;
+      }
       // Preserve opacity variables untouched inside rgb(... / var(--tw-bg-opacity, 1))
       if (/^--tw-(?:bg|text|border|ring|shadow|divide)-opacity$/i.test(name)) {
         out += raw.slice(idx, j);
@@ -1357,7 +1429,7 @@
           const next = transformGradient(res, bgRole, varMap, localVars, tokens, baseHref);
           if (next) out.push(`background-image:${next}${imp}`);
         } else if (/data:image\/svg\+xml/i.test(res)) {
-          const next = rewriteInlineSvgDataUri(res, tokens);
+          const next = rewriteInlineSvgDataUri(res, tokens, !(declW <= 64 && declH <= 64));
           if (next) out.push(`background-image:${next}${imp}`);
         } else if (/url\(/i.test(res)) {
           handleBgUrl(res, selector, declBgColorRaw, declW, declH, imp, baseHref, out, svgUrlsOut);
@@ -1377,7 +1449,7 @@
           const next = transformGradient(res, bgRole, varMap, localVars, tokens, baseHref);
           if (next) out.push(`background:${next}${imp}`);
         } else if (/data:image\/svg\+xml/i.test(res)) {
-          const nextSvg = rewriteInlineSvgDataUri(res, tokens);
+          const nextSvg = rewriteInlineSvgDataUri(res, tokens, !(declW <= 64 && declH <= 64));
           const colTok = extractShorthandColor(res);
           const nextCol = colTok ? transformColor(colTok, bgRole, tokens, !isHtmlOrRoot) : null;
           if (nextSvg) out.push(`background-image:${nextSvg}${imp}`);
@@ -1477,9 +1549,9 @@
 
   function handleBgUrl(res, selector, bgColRaw, w, h, imp, baseHref, out, svgUrlsOut) {
     if (!selector) return;
-    const m = /url\(\s*(['"]?)([^'")]+)\1\s*\)/i.exec(res);
+    const m = /url\(\s*(?:(["'])([^]*?)\1|([^)\s]+))\s*\)/i.exec(res);
     if (!m) return;
-    const rawU = m[2].trim();
+    const rawU = cssUrlOfMatch(m).trim();
     if (!rawU || rawU.startsWith("data:") || rawU.startsWith("blob:")) return;
     const abs = resolveUrl(rawU, baseHref);
     if (/\.svg(?:$|[?#])/i.test(abs) && /^https?:\/\//i.test(abs)) {
@@ -1927,7 +1999,8 @@
 
   function migrateConfig(raw) {
     const cfg = raw && typeof raw === "object" ? raw : {};
-    if ((cfg.schemaVersion || 0) >= SCHEMA_VERSION) {
+    const prev = cfg.schemaVersion || 0;
+    if (prev >= SCHEMA_VERSION) {
       return {
         schemaVersion: SCHEMA_VERSION,
         uiLang: cfg.uiLang,
@@ -1944,13 +2017,18 @@
         cleanedSites[host] = { enabled: s.enabled };
       }
     }
+    // v7 -> v8 keeps every tuned slider (bgTone/fgTone/warmth/mode...) and site rule,
+    // but drops the old implicit photo-softening default once.
+    const keepDefaults = prev === 7 && cfg.defaults && typeof cfg.defaults === "object" ? cfg.defaults : {};
+    const defaults = { ...DEFAULTS.defaults, ...keepDefaults };
+    if (prev === 7) defaults.dimImages = false;
     return {
       schemaVersion: SCHEMA_VERSION,
       uiLang: cfg.uiLang,
       globalEnabled: cfg.globalEnabled ?? true,
       listMode: cfg.listMode || "all",
       autoSkipDark: cfg.autoSkipDark ?? true,
-      defaults: { ...DEFAULTS.defaults },
+      defaults,
       sites: cleanedSites,
       __migrated: true
     };
@@ -1990,6 +2068,7 @@
     rewriteSvgXml,
     rewriteInlineSvgDataUri,
     rewriteCutoutRgbaPixels,
+    isOpaqueWhitePlate,
     rewriteDecls,
     parseCompactCss,
     emitCompactCss,

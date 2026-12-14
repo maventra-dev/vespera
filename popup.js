@@ -1,4 +1,4 @@
-// popup.js — Vespera v4.0 Popup Controller
+// popup.js — Vespera v4.4 Popup Controller
 (() => {
   "use strict";
 
@@ -218,7 +218,7 @@
     $("protectMediaRow").hidden = !isFilter;
     $("protectCanvasRow").hidden = !isFilter;
 
-    $("dimImagesCheck").checked = s.dimImages !== false;
+    $("dimImagesCheck").checked = s.dimImages === true;
     $("crispFontsCheck").checked = Boolean(s.crispFonts);
     $("protectMediaCheck").checked = s.protectMedia !== false;
     $("protectCanvasCheck").checked = Boolean(s.protectCanvas);
