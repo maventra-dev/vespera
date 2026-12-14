@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Vespera — Zero-Lag Dark Mode",
   "short_name": "Vespera",
-  "version": "4.4.1",
+  "version": "4.4.2",
   "description": "Zero-lag, off-thread OKLCH dark mode with 100% native ClearType sharpness and ultra-low RAM.",
   "permissions": [
     "storage",
@@ -54,3 +54,4 @@
     }
   }
 }
+

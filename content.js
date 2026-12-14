@@ -283,6 +283,46 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (!guardSheet) guardSheet = SUPPORTS_ADOPTED ? makeSheet("") : { __vsp: true, __vspText: "" };
   }
 
+  // ---------- Pre-config canvas paint (kills the white flash before storage replies) ----------
+  // Runs synchronously at document_start, before the parser builds any visible content and
+  // long before `chrome.storage.local.get` calls back. Only html/body background + color-scheme
+  // are touched; the element-level theme still comes from the normal engine once config lands.
+  const EARLY_BASE_ID = "__vsp_early_base";
+  let earlyBaseEl = null;
+  let earlyBaseObs = null;
+
+  function installEarlyBase() {
+    if (earlyBaseEl) return;
+    const root = document.documentElement;
+    if (!root) {
+      // document_start can fire a hair before <html> exists in some Chrome builds.
+      if (earlyBaseObs) return;
+      earlyBaseObs = new MutationObserver(() => {
+        if (!document.documentElement) return;
+        earlyBaseObs.disconnect();
+        earlyBaseObs = null;
+        installEarlyBase();
+      });
+      try { earlyBaseObs.observe(document, { childList: true }); } catch { /* ignore */ }
+      return;
+    }
+    if (root.querySelector(`#${EARLY_BASE_ID}`)) {
+      earlyBaseEl = root.querySelector(`#${EARLY_BASE_ID}`);
+      return;
+    }
+    const st = document.createElement("style");
+    st.id = EARLY_BASE_ID;
+    st.textContent = `:root{color-scheme:dark!important}html,body{background-color:#1b1c1d!important}`;
+    (root.head || root).appendChild(st);
+    earlyBaseEl = st;
+  }
+
+  function removeEarlyBase() {
+    if (earlyBaseObs) { earlyBaseObs.disconnect(); earlyBaseObs = null; }
+    if (earlyBaseEl && earlyBaseEl.parentNode) earlyBaseEl.remove();
+    earlyBaseEl = null;
+  }
+
   // ---------- Fast CSSOM Extractor (for same-origin <link> & runtime CSS-in-JS sheets) ----------
 
   const BORDER_SH_KEYS = Object.keys(E.BORDER_SHORTHAND_MAP);
@@ -819,7 +859,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function scheduleSheetSync(delay = 120) {
     // One pending sync only. Resetting on every remote sheet would let a CSS firehose
     // starve the page; a fixed 120 ms window coalesces all replies into one apply.
+    // While the document is still parsing, render-blocking CSS has just landed and the
+    // first paint is imminent: transform immediately instead of waiting out the window.
     if (syncTimer) return;
+    if (document.readyState === "loading") delay = 0;
     syncTimer = setTimeout(() => {
       syncTimer = 0;
       if (engineActive) syncStylesheets();
@@ -2287,6 +2330,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   function disableAll() {
     stopEngine();
+    removeEarlyBase();
     const r = document.documentElement;
     if (!r) return;
     r.removeAttribute("data-vsp");
@@ -2328,7 +2372,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       // Attach coreSheet immediately at document_start -> 0 ms white flash!
       if (document.readyState === "loading") {
         applyAdoptedList(document, [coreSheet]);
+        // The parser may already have inserted render-blocking CSS. Rewrite it in this task
+        // (same-origin synchronously, cross-origin off-thread) and keep watching for more,
+        // instead of waiting for DOMContentLoaded ~1-3 s later.
+        startObserver();
+        syncStylesheets();
       } else {
+        removeEarlyBase();
         if (prevKey !== tokens.cacheKey) {
           auditedEls = new WeakSet();
           guardDirty = true;
@@ -2338,6 +2388,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       }
     } else {
       stopEngine();
+      removeEarlyBase();
       applyAdoptedList(document, [coreSheet]);
     }
   }
@@ -2388,8 +2439,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   }
 
   function runPostLoad() {
-    detectedNativeDark = checkNativeDark();
-    if (currentConfig) applyFromConfig(currentConfig);
+    // Remove the pre-paint guard before native-color probing: leaving it in place would make
+    // every light site read as "already dark" and get auto-skipped.
+    if (currentConfig) {
+      removeEarlyBase();
+      detectedNativeDark = checkNativeDark();
+      applyFromConfig(currentConfig);
+    }
     startRootThemeWatcher();
     if (engineActive) {
       syncStylesheets();
@@ -2421,6 +2477,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   }
 
   // ---------- Synchronous 0 ms Pre-Paint Bootstrap ----------
+
+  // Paint the canvas dark in the very first task, before async storage can reply.
+  installEarlyBase();
 
   try {
     const fast = sessionStorage.getItem(FAST_KEY);
