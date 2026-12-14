@@ -288,8 +288,17 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // long before `chrome.storage.local.get` calls back. Only html/body background + color-scheme
   // are touched; the element-level theme still comes from the normal engine once config lands.
   const EARLY_BASE_ID = "__vsp_early_base";
+  const EARLY_KEY = "__vsp_palette_v1";
   let earlyBaseEl = null;
   let earlyBaseObs = null;
+
+  function readEarlyBase() {
+    try {
+      const v = localStorage.getItem(EARLY_KEY);
+      if (v && (/^#[0-9a-f]{3,6}$/i.test(v) || /^rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)$/.test(v))) return v;
+    } catch { /* storage blocked */ }
+    return "";
+  }
 
   function installEarlyBase() {
     if (earlyBaseEl) return;
@@ -310,9 +319,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       earlyBaseEl = root.querySelector(`#${EARLY_BASE_ID}`);
       return;
     }
+    // Seed the variable with the palette this origin used last time, so an OLED or
+    // tone-shifted profile paints its real color on the very first frame instead of
+    // showing the default gray and then snapping darker.
+    const known = readEarlyBase();
+    if (known) {
+      try { root.style.setProperty("--vsp-base", known); } catch { /* ignore */ }
+    }
     const st = document.createElement("style");
     st.id = EARLY_BASE_ID;
-    st.textContent = `:root{color-scheme:dark!important}html,body{background-color:#1b1c1d!important}`;
+    st.textContent = `:root{color-scheme:dark!important}html,body{background-color:var(--vsp-base,#1b1c1d)!important}`;
     (root.head || root).appendChild(st);
     earlyBaseEl = st;
   }
@@ -2350,6 +2366,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     effective = { ...E.DEFAULTS.defaults, ...settings };
     tokens = E.computeTokens(effective);
     ensureCoreSheet();
+    if (IS_TOP && (/^#[0-9a-f]{3,6}$/i.test(tokens.surfaceBase || "") ||
+      /^rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)$/.test(tokens.surfaceBase || ""))) {
+      try { localStorage.setItem(EARLY_KEY, tokens.surfaceBase); } catch { /* storage blocked */ }
+    }
 
     r.style.setProperty("--vsp-base", tokens.surfaceBase);
     r.style.setProperty("--vsp-well", tokens.surfaceWell);

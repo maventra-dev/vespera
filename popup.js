@@ -1,4 +1,4 @@
-// popup.js - Vespera v4.4.2 Popup Controller
+// popup.js - Vespera v4.4.3 Popup Controller
 (() => {
   "use strict";
 
@@ -326,4 +326,5 @@
     });
   });
 })();
+
 
