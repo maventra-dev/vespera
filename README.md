@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/banner.png" alt="Vespera — Zero-Lag ClearType Dark Mode Engine" width="100%">
+<img src="assets/banner-v4.4.0.png" alt="Vespera — Zero-Lag ClearType Dark Mode Engine" width="100%">
 
 <br>
 
@@ -92,3 +92,4 @@ Kaynak koddan kurulum için depoyu klonlayıp aynı ekrandan yükleyebilirsiniz.
 ## License
 
 Released under the [MIT License](LICENSE).
+
