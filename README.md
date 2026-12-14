@@ -92,4 +92,3 @@ Kaynak koddan kurulum için depoyu klonlayıp aynı ekrandan yükleyebilirsiniz.
 ## License
 
 Released under the [MIT License](LICENSE).
-
