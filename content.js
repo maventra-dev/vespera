@@ -289,15 +289,40 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // are touched; the element-level theme still comes from the normal engine once config lands.
   const EARLY_BASE_ID = "__vsp_early_base";
   const EARLY_KEY = "__vsp_palette_v1";
+  const EARLY_NAME_RE = /^__vsp=(rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|#[0-9a-f]{3,6})$/i;
   let earlyBaseEl = null;
   let earlyBaseObs = null;
 
+  function validEarlyColor(v) {
+    return Boolean(v && (/^#[0-9a-f]{3,6}$/i.test(v) || /^rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)$/.test(v)));
+  }
+
   function readEarlyBase() {
+    // window.name survives cross-origin navigations in the same tab, so it carries the
+    // palette the user is actually on now (even if this origin's localStorage is stale).
+    try {
+      const n = window.name || "";
+      if (EARLY_NAME_RE.test(n)) return n.slice(6);
+    } catch { /* ignore */ }
     try {
       const v = localStorage.getItem(EARLY_KEY);
-      if (v && (/^#[0-9a-f]{3,6}$/i.test(v) || /^rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)$/.test(v))) return v;
+      if (validEarlyColor(v)) return v;
     } catch { /* storage blocked */ }
     return "";
+  }
+
+  function rememberEarlyBase(color) {
+    if (!validEarlyColor(color)) return;
+    try { localStorage.setItem(EARLY_KEY, color); } catch { /* storage blocked */ }
+    try {
+      const n = window.name || "";
+      if (!n || n.startsWith("__vsp=")) window.name = "__vsp=" + color;
+    } catch { /* ignore */ }
+  }
+
+  function forgetEarlyBase() {
+    try { localStorage.removeItem(EARLY_KEY); } catch { /* ignore */ }
+    try { if ((window.name || "").startsWith("__vsp=")) window.name = ""; } catch { /* ignore */ }
   }
 
   function installEarlyBase() {
@@ -328,7 +353,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
     const st = document.createElement("style");
     st.id = EARLY_BASE_ID;
-    st.textContent = `:root{color-scheme:dark!important}html,body{background-color:var(--vsp-base,#1b1c1d)!important}`;
+    // #121212 is Chrome's own dark canvas: between smart (#1b1c1d) and OLED (#0a0a0b),
+    // so the first frame never snaps visibly when no cached tone exists yet.
+    st.textContent = `:root{color-scheme:dark!important}html,body{background-color:var(--vsp-base,#121212)!important}`;
     (root.head || root).appendChild(st);
     earlyBaseEl = st;
   }
@@ -2347,6 +2374,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function disableAll() {
     stopEngine();
     removeEarlyBase();
+    forgetEarlyBase();
     const r = document.documentElement;
     if (!r) return;
     r.removeAttribute("data-vsp");
@@ -2366,10 +2394,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     effective = { ...E.DEFAULTS.defaults, ...settings };
     tokens = E.computeTokens(effective);
     ensureCoreSheet();
-    if (IS_TOP && (/^#[0-9a-f]{3,6}$/i.test(tokens.surfaceBase || "") ||
-      /^rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)$/.test(tokens.surfaceBase || ""))) {
-      try { localStorage.setItem(EARLY_KEY, tokens.surfaceBase); } catch { /* storage blocked */ }
-    }
+    if (IS_TOP) rememberEarlyBase(tokens.surfaceBase);
 
     r.style.setProperty("--vsp-base", tokens.surfaceBase);
     r.style.setProperty("--vsp-well", tokens.surfaceWell);
