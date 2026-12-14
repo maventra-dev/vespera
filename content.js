@@ -157,6 +157,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let fallbackStyleEls = null;
 
   const localSheetState = new WeakMap(); // CSSStyleSheet -> { parsed, srcSig, ruleLen, outSheet, outSig, svgUrls }
+  const opaqueSheets = new WeakSet();    // cross-origin sheets whose cssRules throw -> never probe twice
   const remoteSheets = new Map();        // url -> { rootVars, scopedVars, varRoles, usedVars, imports, svgUrls, outSheet, css, varHash, paletteKey, inflightHash }
   const svgCssCache = new Map();         // `${url}|${fgHex}` -> dataUri | null
   const svgCssRules = new Map();         // `${sel}\x1f${url}` -> { sel, url, imp }
@@ -177,6 +178,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let guardSeq = 0;
   let guardDirty = false;
   let lastGuardKey = "";
+  let lastInlineScanKey = "";
+  let guardRuleKeys = [];               // emitted rule order (document sheet only)
+  let guardRuleCss = [];                // matching rule text
+  let guardIndex = new Map();           // key -> rule index inside the @layer block
+  let guardCssMap = new Map();          // key -> last written rule text
+  let guardSheetRef = null;             // sheet the index maps belong to
+  let guardLayerRule = null;            // CSSLayerBlockRule holding the rules
 
   // Element-level SVG background-icon recolor (mask-image sprites, inline background-image icons)
   const iconGuardMap = new Map();        // abs url -> { id, url, uri, uriKey, inflight }
@@ -545,7 +553,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         rec.inflightHash = "";
         setSheetText(rec.outSheet, rec.mediaWrap ? `@media ${rec.mediaWrap}{${rec.css}}` : rec.css);
         if (engineActive) {
-          if (rec.css && !hadCss && document.body) {
+          if (rec.css && !hadCss) {
             const fbs = document.querySelectorAll("[data-v-fb],[data-v-fbb],[data-v-fba]");
             for (let i = 0; i < fbs.length; i++) {
               fbs[i].removeAttribute("data-v-fb");
@@ -555,7 +563,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
             auditedEls = new WeakSet();
           }
           registerCssSvgUrls(rec.svgUrls);
-          scheduleSheetSync(20);
+          scheduleSheetSync();
         }
       });
     } catch {
@@ -796,14 +804,22 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
 
     if (document.body) {
-      scanInlineAttrs(document.body);
+      // Inline style attributes only need a full pass when the palette changes; DOM mutations
+      // are already handled by checkInlineEl, so re-scanning 10k nodes on every remote sheet
+      // completion was pure repeated work.
+      if (lastInlineScanKey !== tokens.cacheKey) {
+        lastInlineScanKey = tokens.cacheKey;
+        scanInlineAttrs(document.body);
+      }
       invalidateAudit(400);
       scheduleViewportAudit(25, document.body, false);
     }
   }
 
-  function scheduleSheetSync(delay = 35) {
-    if (syncTimer) clearTimeout(syncTimer);
+  function scheduleSheetSync(delay = 120) {
+    // One pending sync only. Resetting on every remote sheet would let a CSS firehose
+    // starve the page; a fixed 120 ms window coalesces all replies into one apply.
+    if (syncTimer) return;
     syncTimer = setTimeout(() => {
       syncTimer = 0;
       if (engineActive) syncStylesheets();
@@ -816,13 +832,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (ds.length !== lastSheetCount) return true;
     for (let i = 0; i < ds.length; i++) {
       const s = ds[i];
-      if (s.disabled || s.__vsp) continue;
+      if (s.disabled || s.__vsp || opaqueSheets.has(s)) continue;
       try {
         const len = s.cssRules.length;
         const prev = localSheetState.get(s);
         if (!prev && len > 0) return true;
         if (prev && prev.ruleLen !== len) return true;
-      } catch { /* cross-origin */ }
+      } catch { opaqueSheets.add(s); /* cross-origin: don't pay the exception again */ }
     }
     return false;
   }
@@ -963,6 +979,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   function buildGuardCss(forShadow) {
     const out = [];
+    const keys = [];
     const boost = ":not(#_vsp1#_vsp2#_vsp3)"; // Specificity (3,x,x) beats any page `#id .cls !important` rule!
     for (const e of guardMap.values()) {
       const d = [];
@@ -1012,10 +1029,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         out.push(forShadow
           ? `[data-v-fbb="${e.id}"]${boost}::before,[data-v-fba="${e.id}"]${boost}::after{${body};}`
           : `html[data-vsp="smart"] [data-v-fbb="${e.id}"]${boost}::before,html[data-vsp="oled"] [data-v-fbb="${e.id}"]${boost}::before,html[data-vsp="smart"] [data-v-fba="${e.id}"]${boost}::after,html[data-vsp="oled"] [data-v-fba="${e.id}"]${boost}::after{${body};}`);
+        keys.push(`g${e.id}b`);
       } else {
         out.push(forShadow
           ? `:is([data-v-inl="${e.id}"],[data-v-fb="${e.id}"])${boost}{${body};}`
           : `html[data-vsp="smart"] :is([data-v-inl="${e.id}"],[data-v-fb="${e.id}"])${boost},html[data-vsp="oled"] :is([data-v-inl="${e.id}"],[data-v-fb="${e.id}"])${boost}{${body};}`);
+        keys.push(`g${e.id}`);
       }
     }
     for (const g of iconGuardMap.values()) {
@@ -1024,18 +1043,77 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       out.push(forShadow
         ? `[data-v-fbi="${g.id}"]${boost}{${body};}`
         : `html[data-vsp="smart"] [data-v-fbi="${g.id}"]${boost},html[data-vsp="oled"] [data-v-fbi="${g.id}"]${boost}{${body};}`);
+      keys.push(`i${g.id}`);
     }
     // Layered `!important` outranks every unlayered page `!important` (and later layers),
     // so Tailwind/@layer themes can't repaint our text back to dark ink.
+    if (!forShadow) { guardRuleKeys = keys; guardRuleCss = out.slice(); }
     return out.length ? `@layer vsp-guard{${out.join("\n")}}` : "";
+  }
+
+  let guardFlushTimer = 0;
+  function scheduleGuardFlush(delay = 80) {
+    if (guardFlushTimer) return;
+    guardFlushTimer = setTimeout(() => {
+      guardFlushTimer = 0;
+      flushGuardSheets();
+    }, delay);
+  }
+
+  function resetGuardIndex() {
+    guardIndex = new Map();
+    guardCssMap = new Map();
+    guardLayerRule = null;
+    guardSheetRef = guardSheet;
+    if (!SUPPORTS_ADOPTED || !guardSheet || !guardSheet.cssRules) return;
+    const block = guardSheet.cssRules[0];
+    if (!block || typeof block.insertRule !== "function" || !block.cssRules) return;
+    // Only trust the cached order when the block holds exactly what we last emitted.
+    if (block.cssRules.length !== guardRuleKeys.length) return;
+    for (let i = 0; i < guardRuleKeys.length; i++) {
+      guardIndex.set(guardRuleKeys[i], i);
+      guardCssMap.set(guardRuleKeys[i], guardRuleCss[i]);
+    }
+    guardLayerRule = block;
   }
 
   function flushGuardSheets() {
     if (!guardDirty && lastGuardKey === tokens.cacheKey) return;
     guardDirty = false;
-    lastGuardKey = tokens.cacheKey;
     if (!guardSheet) ensureCoreSheet();
-    setSheetText(guardSheet, buildGuardCss(false));
+
+    const paletteChanged = lastGuardKey !== tokens.cacheKey;
+    lastGuardKey = tokens.cacheKey;
+
+    const fullCss = buildGuardCss(false);
+    // Replacing the whole adopted sheet invalidates style for the entire document, and the
+    // audit adds rules one batch at a time. Patch single rules inside the @layer block instead
+    // (insertRule/deleteRule touch only their own selectors); the full text is only used for a
+    // palette switch, the first paint, or when the cached rule order can't be trusted.
+    let incremental = SUPPORTS_ADOPTED && !paletteChanged && guardSheetRef === guardSheet &&
+      guardLayerRule && guardLayerRule.cssRules.length === guardIndex.size &&
+      guardRuleKeys.length >= guardIndex.size;
+    if (incremental) {
+      try {
+        for (let i = 0; i < guardRuleCss.length; i++) {
+          const k = guardRuleKeys[i];
+          const css = guardRuleCss[i];
+          if (guardCssMap.get(k) === css) continue;
+          const at = guardIndex.has(k) ? guardIndex.get(k) : guardLayerRule.cssRules.length;
+          if (guardIndex.has(k)) guardLayerRule.deleteRule(at);
+          guardLayerRule.insertRule(css, at);
+          guardIndex.set(k, at);
+          guardCssMap.set(k, css);
+        }
+        guardSheet.__vspText = ""; // rules no longer match the cached text
+      } catch {
+        incremental = false;
+      }
+    }
+    if (!incremental) {
+      setSheetText(guardSheet, fullCss);
+      resetGuardIndex();
+    }
     if (shadowRefs.length > 0) {
       const shCss = buildGuardCss(true);
       for (let i = 0; i < shadowRefs.length; i++) {
@@ -1170,6 +1248,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length > 0) return true;
     }
     return false;
+  }
+
+  function relLum255(r, g, b) {
+    const f = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+  }
+
+  function contrastRatio(r1, g1, b1, r2, g2, b2) {
+    const l1 = relLum255(r1, g1, b1), l2 = relLum255(r2, g2, b2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
   }
 
   function isSwitchKnobOrColorSwatch(el, rect, cs, bgParsed) {
@@ -1596,14 +1684,21 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
             }
           }
           const onBrightBrand = effC >= 0.08 && effL >= 0.59;
+          // Dark ink (#141517) is the cheapest rescue on a saturated bright surface: it stays
+          // legible on Instagram/Facebook blue (5.8:1) and Twitter cyan, where white label text
+          // is only 2.3-3.1:1. Only switch when the measured ratio actually passes; otherwise
+          // fall through to the white/tinted-lift branches below.
+          const bgParsed = effBgStr ? E.parseColor(effBgStr) : null;
+          const darkInkOk = Boolean(bgParsed && bgParsed.a >= 0.85 &&
+            contrastRatio(20, 21, 23, bgParsed.r, bgParsed.g, bgParsed.b) >= 4.6);
           if (fL < 0.55) {
             // Keep crisp dark text if sitting on a preserved bright orange/yellow/lime brand bar!
             const onPhoto = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent") && !isIconCarrier;
             if (!onPhoto && !onBrightBrand) fbFg = rawFgCol;
           } else if (fL >= 0.66 && !fbBg && !isIconCarrier) {
-            if (onBrightBrand && (fL - effL) < 0.26) {
+            if (onBrightBrand) {
               // Washed-out white/gray text on bright orange/yellow/cyan bar (e.g. Hacker News #ff6600, Bootstrap warning) -> crisp dark ink!
-              fbFg = "!#141517";
+              if ((fL - effL) < 0.26 || darkInkOk) fbFg = "!#141517";
             } else if (effAnc && effAnc !== el && effC < 0.055 && effL >= 0.64) {
               const ancRole = (effAnc === document.body || effAnc.id === "app" || effAnc.id === "__next" || effAnc.id === "__nuxt" || effAnc.id === "root") ? "bg-canvas" : "bg";
               const aid = internGuard(effBgStr, ancRole, "", "", "", false);
@@ -1612,6 +1707,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               // Tinted light ink on a saturated mid-dark brand surface (salmon "IDIOM" label on a red card:
               // 2.6:1) -> pure white. Already-white labels have fL-effL ~0.48 and are left untouched.
               fbFg = "!#ffffff";
+            } else if (h <= 64 && bgParsed && bgParsed.a >= 0.85 && effC >= 0.08 &&
+              contrastRatio(fc.r, fc.g, fc.b, bgParsed.r, bgParsed.g, bgParsed.b) < 4.4) {
+              // Small pill/badge on a saturated surface (n11 pink campaign label: white 3.54:1):
+              // pick whichever ink actually measures AA instead of trusting a light/dark guess.
+              if (darkInkOk) fbFg = "!#141517";
+              else if (contrastRatio(255, 255, 255, bgParsed.r, bgParsed.g, bgParsed.b) >= 4.5) fbFg = "!#ffffff";
             }
           }
         }
@@ -1637,7 +1738,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
 
     // ===== PHASE 2: WRITE ONLY (ONE SINGLE BATCHED STYLE UPDATE -> 0 FORCED RECALCS!) =====
-    if (guardDirty) flushGuardSheets();
+    // Batch guard-rule replays: replacing the whole adopted sheet invalidates style for the
+    // entire document. One replay per ~80 ms instead of one per audit slice keeps first-paint
+    // style recalcs near zero without delaying the first visible batch.
+    if (guardDirty) {
+      if (auditQueue.length > 0) scheduleGuardFlush(80);
+      else flushGuardSheets();
+    }
     commitWriteTriples(writes);
 
     for (let i = 0; i < svgWrites.length; i++) {
@@ -1869,7 +1976,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
                 n.addEventListener("load", () => {
                   if (engineActive) {
                     auditedEls = new WeakSet();
-                    scheduleSheetSync(20);
+                    scheduleSheetSync();
                   }
                 }, { once: true });
               }
@@ -1892,10 +1999,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               needSync = true;
               if (t.tagName === "LINK") {
                 t.addEventListener("load", () => {
-                  if (engineActive) { auditedEls = new WeakSet(); scheduleSheetSync(15); }
+                  if (engineActive) { auditedEls = new WeakSet(); scheduleSheetSync(); }
                 }, { once: true });
               }
-              setTimeout(() => { if (engineActive) { auditedEls = new WeakSet(); syncStylesheets(); } }, 110);
+              setTimeout(() => { if (engineActive) scheduleSheetSync(); }, 110);
             }
           } else if (a === "src") {
             if (t.tagName === "IMG") {
@@ -1926,7 +2033,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       }
 
       if (!needSync && addedEl && hasCssInJsChanges()) needSync = true;
-      if (needSync) scheduleSheetSync(35);
+      if (needSync) scheduleSheetSync();
       if ((pendingInlineEls.size > 0 || pendingSubtrees.size > 0) && !mutFlushTimer) {
         mutFlushTimer = setTimeout(flushMut, 80);
       }
@@ -2067,16 +2174,25 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function startRootThemeWatcher() {
     if (rootThemeObs || !document.documentElement) return;
     let tmr = 0;
+    let lastProbe = 0;
     rootThemeObs = new MutationObserver(() => {
       if (tmr) clearTimeout(tmr);
-      tmr = setTimeout(() => {
+      const run = () => {
         tmr = 0;
+        // Coalesce chatty body-class mutations (modals, cookie banners) into at most one
+        // expensive native-color probe per 600 ms; a trailing timer keeps real theme
+        // switches from being lost.
+        const now = performance.now();
+        const wait = 600 - (now - lastProbe);
+        if (wait > 0) { tmr = setTimeout(run, wait); return; }
+        lastProbe = now;
         const nextDark = checkNativeDark();
         if (nextDark !== detectedNativeDark && currentConfig) {
           detectedNativeDark = nextDark;
           applyFromConfig(currentConfig);
         }
-      }, 90);
+      };
+      tmr = setTimeout(run, 90);
     });
     const opts = { attributes: true, subtree: false, attributeFilter: ["class", ...ROOT_DARK_ATTRS] };
     rootThemeObs.observe(document.documentElement, opts);
@@ -2279,32 +2395,14 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       syncStylesheets();
       startObserver();
     }
-    // Catch skeleton -> hydrated React/Vue/VitePress theme swaps & late CSS-in-JS even if initially skipped (two quick bounded ticks, 0 ongoing polling!)
-    setTimeout(() => {
-      if (!currentConfig) return;
-      const lateDark = checkNativeDark();
-      if (lateDark !== detectedNativeDark) {
-        detectedNativeDark = lateDark;
-        applyFromConfig(currentConfig);
-        return;
-      }
-      if (engineActive && document.body) {
-        if (hasCssInJsChanges()) syncStylesheets();
-        enqueueVisibleRoots(document.body, true);
-      }
-    }, 450);
-    setTimeout(() => {
-      if (engineActive && document.body) {
-        if (hasCssInJsChanges()) syncStylesheets();
-        enqueueVisibleRoots(document.body, true);
-      }
-    }, 1300);
-    // Two late rescue passes for slow CDN CSS / lazy sections (bounded, never polls)
-    for (const delay of [3200, 8000]) {
+    // Late CSS-in-JS can mutate rules without any DOM mutation. Check for real rule changes
+    // (cheap, cached) and resync only when something actually changed. Never force a full
+    // DOM re-audit on a timer: mutations/scroll already cover new sections, and the old
+    // unconditional passes were the biggest first-load cost on large catalogs.
+    for (const delay of [450, 1300, 3200, 8000]) {
       setTimeout(() => {
         if (!engineActive || !document.body) return;
         if (hasCssInJsChanges()) syncStylesheets();
-        enqueueVisibleRoots(document.body, true);
       }, delay);
     }
   }
@@ -2339,15 +2437,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       runPostLoad();
     }, { once: true });
     window.addEventListener("load", () => {
-      const loadDark = checkNativeDark();
-      if (loadDark !== detectedNativeDark && currentConfig) {
-        detectedNativeDark = loadDark;
-        applyFromConfig(currentConfig);
-        return;
-      }
-      if (engineActive) {
+      // No second full native-dark probe: the root theme watcher already reacts to class /
+      // data-theme changes, and re-reading native colors means tearing every adopted sheet
+      // out and forcing a document-wide recalc.
+      if (engineActive && hasCssInJsChanges()) {
         auditedEls = new WeakSet();
-        scheduleSheetSync(60);
+        scheduleSheetSync();
       }
     }, { once: true });
   } else {
