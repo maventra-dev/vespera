@@ -183,6 +183,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let globalRoles = Object.create(null);
   let colorUsedVars = new Set();
   let lastSheetCount = 0;
+  let lastSyncKey = null;
 
   // Shadow DOM tracking via WeakRef (0 detached DOM retention!)
   const seenShadows = new WeakSet();
@@ -733,11 +734,62 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
   }
 
+  // The early canvas sheet is ours, not the page's. Feeding it back into the transform used
+  // to emit `html,body{background-color:<literal>!important}` as an adopted sheet, which then
+  // outranked the palette's own `var(--vsp-base)` rule: the page stayed on the seed color
+  // (#121212) until DCL removed the sheet. Skipping it keeps the first frame on the live tone.
+  function isEarlyBaseSheet(s) {
+    const o = s && s.ownerNode;
+    return Boolean(o && o.id === EARLY_BASE_ID);
+  }
+
+  // MutationObserver fires once per <style>/<link> insertion and the 120 ms window can land on
+  // a set that was already transformed. Those no-op passes still cost a full merge + var-hash
+  // walk (7-10 ms on GitHub, ~25 ms per load) and re-trigger the viewport audit for nothing.
+  function sheetsUnchanged() {
+    if (!document.documentElement) return false;
+    const ds = document.styleSheets;
+    if (!ds || ds.length !== lastSheetCount) return false;
+    for (let i = 0; i < ds.length; i++) {
+      const s = ds[i];
+      if (s.disabled || s.__vsp || isEarlyBaseSheet(s)) continue;
+      const owner = s.ownerNode;
+      if (owner && owner.hasAttribute && owner.hasAttribute("data-vsp-fb")) continue;
+      const prev = localSheetState.get(s);
+      if (!prev) return false;
+      let len;
+      try { len = s.cssRules.length; } catch { return false; }
+      if (prev.ruleLen !== len) return false;
+      if (owner && owner.tagName === "STYLE") {
+        const t = owner.textContent || "";
+        if (t.length > 0 && (t.length + ":" + E.fnv1a(t.slice(0, 128) + t.slice(-128))) !== prev.textSig) return false;
+      }
+    }
+    if (SUPPORTS_ADOPTED && document.adoptedStyleSheets) {
+      const ad = document.adoptedStyleSheets;
+      for (let i = 0; i < ad.length; i++) {
+        const s = ad[i];
+        if (!s || s.__vsp) continue;
+        // A page-owned constructed sheet can be rewritten in place with the same rule
+        // count (replaceSync), so it is never safe to call the set unchanged.
+        return false;
+      }
+    }
+    return true;
+  }
+
   function syncStylesheets() {
     if (!engineActive || !document.documentElement) return;
+    const osPrefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    // The skip key carries everything a pass depends on outside the sheet list: palette,
+    // OS scheme (changes emitted colors) and the :root/body custom properties that feed
+    // the variable merge. Anything else that matters shows up as a sheet change.
+    const inlineSig = (document.documentElement.getAttribute("style") || "") + "|" + (document.body ? (document.body.getAttribute("style") || "") : "");
+    const syncKey = `${tokens.cacheKey}|${osPrefersDark ? 1 : 0}|${inlineSig}`;
+    if (lastSyncKey === syncKey && sheetsUnchanged()) return;
+    lastSyncKey = syncKey;
     ensureCoreSheet();
 
-    const osPrefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
     const items = [];
     const visitedUrls = new Set();
 
@@ -756,7 +808,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (docSheets) {
       for (let i = 0; i < docSheets.length; i++) {
         const s = docSheets[i];
-        if (s.disabled || s.__vsp) continue;
+        if (s.disabled || s.__vsp || isEarlyBaseSheet(s)) continue;
         const owner = s.ownerNode;
         if (owner && owner.hasAttribute && owner.hasAttribute("data-vsp-fb")) continue;
         try {
@@ -949,7 +1001,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (ds.length !== lastSheetCount) return true;
     for (let i = 0; i < ds.length; i++) {
       const s = ds[i];
-      if (s.disabled || s.__vsp || opaqueSheets.has(s)) continue;
+      if (s.disabled || s.__vsp || opaqueSheets.has(s) || isEarlyBaseSheet(s)) continue;
       try {
         const len = s.cssRules.length;
         const prev = localSheetState.get(s);
@@ -2042,6 +2094,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   function isSheetNode(n) {
     if (!n || n.nodeType !== 1) return false;
+    if (n.id === EARLY_BASE_ID) return false;
     if (n.hasAttribute && n.hasAttribute("data-vsp-fb")) return false;
     if (n.tagName === "STYLE") return true;
     return n.tagName === "LINK" && (n.getAttribute("rel") || "").toLowerCase().includes("stylesheet");
