@@ -34,7 +34,7 @@
 ## Installation
 
 ### From a release
-1. Download **`vespera-v4.4.4-chrome-mv3.zip`** from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it.
+1. Download **`vespera-v4.4.5-chrome-mv3.zip`** from [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) and extract it.
 2. Open `chrome://extensions` (`brave://extensions` / `edge://extensions`).
 3. Enable **Developer mode**, click **Load unpacked** and select the extracted folder.
 
@@ -81,7 +81,7 @@ vespera/
 * **Kontroller:** Site bazında açma/kapama, motor ve ton kaydırıcıları, isteğe bağlı görsel yumuşatma (performans için varsayılan kapalı) ve **`Alt + Shift + D`** ile anlık geçiş.
 
 ### Kurulum
-1. **`vespera-v4.4.4-chrome-mv3.zip`** dosyasını [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) sayfasından indirip çıkarın.
+1. **`vespera-v4.4.5-chrome-mv3.zip`** dosyasını [**Releases**](https://github.com/maventra-dev/vespera/releases/latest) sayfasından indirip çıkarın.
 2. `chrome://extensions` (`brave://extensions` / `edge://extensions`) sayfasını açın.
 3. **Geliştirici modu**nu açın, **Paketlenmemiş öğe yükle** ile çıkarılan klasörü seçin.
 
@@ -92,6 +92,3 @@ Kaynak koddan kurulum için depoyu klonlayıp aynı ekrandan yükleyebilirsiniz.
 ## License
 
 Released under the [MIT License](LICENSE).
-
-
-

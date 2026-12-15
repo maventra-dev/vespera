@@ -122,6 +122,14 @@ html[data-vsp="palette"] [data-v-fbl="1"]{
 :where(html[data-vsp="smart"],html[data-vsp="oled"]) :where(svg:not([fill])){
   fill:currentColor;
 }
+/* Disabled controls must still LOOK disabled. A pale "not yet valid" CTA (#ef8f93) is themed into a
+   deep saturated maroon, which the user reads as an enabled primary button. Washing the control out
+   keeps its own hue but drops emphasis, so disabled state survives theming on any palette. */
+html[data-vsp="smart"] :is(button,[role="button"],input[type="submit"],input[type="button"],input[type="reset"]):is(:disabled,[aria-disabled="true"]),
+html[data-vsp="oled"] :is(button,[role="button"],input[type="submit"],input[type="button"],input[type="reset"]):is(:disabled,[aria-disabled="true"]){
+  filter:grayscale(.3) opacity(.6)!important;
+  cursor:not-allowed!important;
+}
 /* Mode 3: Static Palette (0 JS rewriting) */
 html[data-vsp="palette"]{color-scheme:dark!important;background-color:var(--vsp-base,#1a1d22)!important;min-height:100vh!important;}
 html[data-vsp="palette"] body{background-color:var(--vsp-base,#1a1d22)!important;color:var(--vsp-fg,#cbd0d8)!important;}
@@ -2483,6 +2491,38 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     } catch { /* ignore */ }
   }
 
+  // A dark splash/loader at DOMContentLoaded is not proof of a dark site. Payment and
+  // dashboard SPAs often boot on a near-black shell and swap to a light app once data
+  // lands; the old single probe locked them out permanently (white page, no theme, no
+  // retry). Keep the verdict provisional and re-measure the surface a few times.
+  let nativeRecheckTimers = [];
+  function clearNativeRecheck() {
+    for (let i = 0; i < nativeRecheckTimers.length; i++) clearTimeout(nativeRecheckTimers[i]);
+    nativeRecheckTimers = [];
+  }
+
+  function scheduleNativeRecheck() {
+    clearNativeRecheck();
+    let darkStreak = 0;
+    const probe = () => {
+      if (!currentConfig || !currentConfig.autoSkipDark) return;
+      // Only re-check while the site is still skipped as "native dark". If the user forced
+      // it on in the meantime the engine already runs, and a probe would briefly strip
+      // its stylesheets.
+      if (lastState.reason !== "native_dark" || !document.body) return;
+      if (!checkNativeDark()) {
+        detectedNativeDark = false;
+        clearNativeRecheck();
+        applyFromConfig(currentConfig);
+        return;
+      }
+      darkStreak++;
+      if (darkStreak >= 2 && document.readyState === "complete") clearNativeRecheck();
+    };
+    const delays = [600, 1300, 2400, 4200, 7000];
+    for (let i = 0; i < delays.length; i++) nativeRecheckTimers.push(setTimeout(probe, delays[i]));
+  }
+
   function runPostLoad() {
     // Remove the pre-paint guard before native-color probing: leaving it in place would make
     // every light site read as "already dark" and get auto-skipped.
@@ -2490,6 +2530,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       removeEarlyBase();
       detectedNativeDark = checkNativeDark();
       applyFromConfig(currentConfig);
+      if (detectedNativeDark) scheduleNativeRecheck();
     }
     startRootThemeWatcher();
     if (engineActive) {
@@ -2647,3 +2688,4 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
   });
 })();
+
