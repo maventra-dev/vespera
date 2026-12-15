@@ -165,6 +165,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let fallbackStyleEls = null;
 
   const localSheetState = new WeakMap(); // CSSStyleSheet -> { parsed, srcSig, ruleLen, outSheet, outSig, svgUrls }
+  // Same stylesheet URL, different CSSStyleSheet object: client-side routing and CSS-in-JS
+  // frameworks re-insert <link> tags for bundles that are already loaded, and every new tag is
+  // a new object the CSSStyleSheet WeakMap has never seen. Re-walking the CSSOM for it is pure
+  // repeated work (one GitHub brand bundle costs ~50 ms and was parsed four times per load),
+  // so the parse tree is shared per URL.
+  const urlSheetState = new Map();       // absolute href -> { parsed, ruleLen }
+  const URL_SHEET_LIMIT = 96;
   const opaqueSheets = new WeakSet();    // cross-origin sheets whose cssRules throw -> never probe twice
   const remoteSheets = new Map();        // url -> { rootVars, scopedVars, varRoles, usedVars, imports, svgUrls, outSheet, css, varHash, paletteKey, inflightHash }
   const svgCssCache = new Map();         // `${url}|${fgHex}` -> dataUri | null
@@ -567,13 +574,29 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       return prev;
     }
 
+    // Re-linking an already transformed bundle: reuse the shared parse instead of walking
+    // its rules again. ruleLen guards against a mutated sheet under the same URL. Only the
+    // parse is shared - each <link> keeps its own output sheet so cascade order is identical
+    // to before.
+    const urlKey = sheet.href && /^https?:/i.test(sheet.href) ? sheet.href : "";
+    let parsed = null;
+    if (urlKey) {
+      const shared = urlSheetState.get(urlKey);
+      if (shared && shared.ruleLen === ruleLen) parsed = shared.parsed;
+    }
+
     const href = sheet.href || location.href;
-    // Prefer zero-CSSOM-loss raw text parsing for inline <style> unless JS dynamically mutated cssRules via insertRule!
-    let parsed;
-    if (isStyleTag && rawText.trim().length > 0 && (!prev || prev.textSig !== textSig)) {
-      parsed = E.parseCompactCss(rawText, href);
-    } else {
-      parsed = extractFromCssRules(sheet.cssRules, href);
+    if (!parsed) {
+      // Prefer zero-CSSOM-loss raw text parsing for inline <style> unless JS dynamically mutated cssRules via insertRule!
+      if (isStyleTag && rawText.trim().length > 0 && (!prev || prev.textSig !== textSig)) {
+        parsed = E.parseCompactCss(rawText, href);
+      } else {
+        parsed = extractFromCssRules(sheet.cssRules, href);
+      }
+      if (urlKey) {
+        if (urlSheetState.size >= URL_SHEET_LIMIT) urlSheetState.clear();
+        urlSheetState.set(urlKey, { parsed, ruleLen });
+      }
     }
 
     const entry = {
