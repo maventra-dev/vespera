@@ -327,10 +327,17 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // long before `chrome.storage.local.get` calls back. Only html/body background + color-scheme
   // are touched; the element-level theme still comes from the normal engine once config lands.
   const EARLY_BASE_ID = "__vsp_early_base";
+  const CURTAIN_ID = "__vsp_curtain";
   const EARLY_KEY = "__vsp_palette_v1";
   const EARLY_NAME_RE = /^__vsp=(rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|#[0-9a-f]{3,6})$/i;
   let earlyBaseEl = null;
   let earlyBaseObs = null;
+  // The curtain lives in its own <style> so the pre-probe base colors can be stripped
+  // (native-dark sampling needs the page's real colors) without uncovering the viewport.
+  let curtainEl = null;
+  // A dark surface at DOMContentLoaded is provisional until the recheck probes confirm it:
+  // holds the curtain up so a light app behind a dark loader never paints natively.
+  let provisionalDark = false;
   // The curtain is armed once per document, at document_start, and dropped exactly once.
   // Re-arming it later (after the engine or a skip decision removed the early base) would
   // black out a page that is already painted.
@@ -372,6 +379,22 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     try { if ((window.name || "").startsWith("__vsp=")) window.name = ""; } catch { /* ignore */ }
   }
 
+  function ensureCurtainStyle(root) {
+    if (curtainEl) return;
+    const existing = root.querySelector(`#${CURTAIN_ID}`);
+    if (existing) { curtainEl = existing; return; }
+    const cs = document.createElement("style");
+    cs.id = CURTAIN_ID;
+    // The `data-vsp-c` curtain covers the viewport until the first audit pass has guarded
+    // the visible tree: it is the only way to keep a page that paints `main` white 250 ms
+    // after its shell from showing that white band at all. Pseudo-element, so it steals no
+    // node from the page, and `pointer-events:none` keeps clicks working while it fades.
+    cs.textContent = `html[data-vsp-c]::after{content:"";position:fixed;inset:0;` +
+      `background:var(--vsp-base,#121212);z-index:2147483646;pointer-events:none}`;
+    (root.head || root).appendChild(cs);
+    curtainEl = cs;
+  }
+
   function installEarlyBase() {
     if (earlyBaseEl) return;
     const root = document.documentElement;
@@ -387,6 +410,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       try { earlyBaseObs.observe(document, { childList: true }); } catch { /* ignore */ }
       return;
     }
+    ensureCurtainStyle(root);
     if (root.querySelector(`#${EARLY_BASE_ID}`)) {
       earlyBaseEl = root.querySelector(`#${EARLY_BASE_ID}`);
       return;
@@ -402,23 +426,34 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     st.id = EARLY_BASE_ID;
     // #121212 is Chrome's own dark canvas: between smart (#1b1c1d) and OLED (#0a0a0b),
     // so the first frame never snaps visibly when no cached tone exists yet.
-    // The `data-vsp-c` curtain covers the viewport until the first audit pass has guarded
-    // the visible tree: it is the only way to keep a page that paints `main` white 250 ms
-    // after its shell from showing that white band at all. Pseudo-element, so it steals no
-    // node from the page, and `pointer-events:none` keeps clicks working while it fades.
     st.textContent = `:root{color-scheme:dark!important}` +
-      `html,body{background-color:var(--vsp-base,#121212)!important}` +
-      `html[data-vsp-c]::after{content:"";position:fixed;inset:0;background:var(--vsp-base,#121212);` +
-      `z-index:2147483646;pointer-events:none}`;
+      `html,body{background-color:var(--vsp-base,#121212)!important}`;
     (root.head || root).appendChild(st);
     earlyBaseEl = st;
     if (!curtainDropped) {
       try { root.setAttribute("data-vsp-c", "1"); } catch { /* ignore */ }
-      if (!curtainTimer) curtainTimer = setTimeout(dropCurtain, CURTAIN_MAX_MS);
+      if (!curtainTimer) curtainTimer = setTimeout(curtainFailsafe, CURTAIN_MAX_MS);
     }
   }
 
+  // Safety net for a page whose engine never starts (storage never replies): the curtain must
+  // not outlive the cap. While the parser is still loading it is extended (hard stop at 2x),
+  // because dropping it there uncovers a shell that has not rendered its app yet.
+  function curtainFailsafe() {
+    curtainTimer = 0;
+    if (curtainDropped) return;
+    if (provisionalDark) { curtainTimer = setTimeout(curtainFailsafe, 400); return; }
+    const armed = curtainArmedAt || 0;
+    if (armed && document.readyState === "loading" && performance.now() - armed < CURTAIN_MAX_MS * 2) {
+      curtainTimer = setTimeout(curtainFailsafe, 400);
+      return;
+    }
+    dropCurtain();
+  }
+
   function dropCurtain() {
+    if (curtainDropped) return true;
+    if (provisionalDark) return false;
     curtainDropped = true;
     if (curtainTimer) { clearTimeout(curtainTimer); curtainTimer = 0; }
     if (curtainPoll) { clearTimeout(curtainPoll); curtainPoll = 0; }
@@ -426,13 +461,21 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       const root = document.documentElement;
       if (root && root.hasAttribute("data-vsp-c")) root.removeAttribute("data-vsp-c");
     } catch { /* ignore */ }
+    if (curtainEl && curtainEl.parentNode) curtainEl.remove();
+    curtainEl = null;
     if (engineActive) startLightWatch();
+    return true;
   }
 
-  function removeEarlyBase() {
+  // Removes only the forced canvas colors; the curtain stays up.
+  function removeEarlyColors() {
     if (earlyBaseObs) { earlyBaseObs.disconnect(); earlyBaseObs = null; }
     if (earlyBaseEl && earlyBaseEl.parentNode) earlyBaseEl.remove();
     earlyBaseEl = null;
+  }
+
+  function removeEarlyBase() {
+    removeEarlyColors();
     dropCurtain();
   }
 
@@ -1988,8 +2031,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     // samples "clean" and the app then paints white 3 s later on a slow phone), or the page
     // has finished parsing but its app has not rendered any content yet.
     const ready = document.readyState !== "loading" && pageHasVisibleContent();
-    if (!big && ready && stable > 220 && now - curtainArmedAt > 260) { dropCurtain(); return; }
-    if (now - curtainArmedAt < CURTAIN_MAX_MS) curtainPoll = setTimeout(curtainTick, 60);
+    if (!big && ready && stable > 220 && now - curtainArmedAt > 260) { if (dropCurtain()) return; }
+    if (now - curtainArmedAt < CURTAIN_MAX_MS || provisionalDark) curtainPoll = setTimeout(curtainTick, 60);
+    // A parser that is still loading at the cap has not rendered its app yet; hold a little
+    // longer (hard stop at 2x) instead of uncovering a blank shell that paints white later.
+    else if (document.readyState === "loading" && now - curtainArmedAt < CURTAIN_MAX_MS * 2) curtainPoll = setTimeout(curtainTick, 60);
     else dropCurtain();
   }
 
@@ -2981,6 +3027,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (tmr) clearTimeout(tmr);
       const run = () => {
         tmr = 0;
+        // The post-load native probe owns the verdict until its rechecks settle.
+        if (provisionalDark) return;
         // Coalesce chatty body-class mutations (modals, cookie banners) into at most one
         // expensive native-color probe per 600 ms; a trailing timer keeps real theme
         // switches from being lost.
@@ -3147,7 +3195,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         startObserver();
         syncStylesheets();
       } else {
-        removeEarlyBase();
+        removeEarlyColors();
         if (prevKey !== tokens.cacheKey) {
           auditedEls = new WeakSet();
           guardDirty = true;
@@ -3182,6 +3230,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function applyFromConfig(raw) {
     currentConfig = raw;
     const res = resolveConfig(raw);
+    if (provisionalDark && !res.active && res.reason !== "native_dark") provisionalDark = false;
     lastState = {
       active: res.active,
       reason: res.reason,
@@ -3222,31 +3271,58 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     let darkStreak = 0;
     const probe = () => {
       if (!currentConfig || !currentConfig.autoSkipDark) return;
-      // Only re-check while the site is still skipped as "native dark". If the user forced
-      // it on in the meantime the engine already runs, and a probe would briefly strip
-      // its stylesheets.
-      if (lastState.reason !== "native_dark" || !document.body) return;
+      // Re-check while the verdict is provisional OR while the site is already skipped as
+      // "native dark". Once the user forces the engine on, `lastState.reason` is no longer
+      // "native_dark" and the probe stops stripping the live stylesheets.
+      if (!provisionalDark && lastState.reason !== "native_dark") return;
+      if (!document.body) return;
       if (!checkNativeDark()) {
+        // The dark surface at DOMContentLoaded was only a loader: keep the theme on and let
+        // the curtain lift on the normal clean tick.
         detectedNativeDark = false;
+        provisionalDark = false;
         clearNativeRecheck();
         applyFromConfig(currentConfig);
         return;
       }
       darkStreak++;
-      if (darkStreak >= 2 && document.readyState === "complete") clearNativeRecheck();
+      if (lastState.reason === "native_dark") {
+        if (darkStreak >= 2 && document.readyState === "complete") clearNativeRecheck();
+        return;
+      }
+      // Two consecutive dark probes: the site really is dark, but only if it has rendered
+      // something. An empty shell (no text, media or large box yet) proves nothing: keep the
+      // theme on and release the curtain, so a light app that mounts later is themed instead
+      // of flashing natively.
+      if (darkStreak >= 2) {
+        provisionalDark = false;
+        if (pageHasVisibleContent()) {
+          detectedNativeDark = true;
+          applyFromConfig(currentConfig);
+        } else {
+          detectedNativeDark = false;
+          clearNativeRecheck();
+        }
+      }
     };
     const delays = [600, 1300, 2400, 4200, 7000];
     for (let i = 0; i < delays.length; i++) nativeRecheckTimers.push(setTimeout(probe, delays[i]));
   }
 
   function runPostLoad() {
-    // Remove the pre-paint guard before native-color probing: leaving it in place would make
-    // every light site read as "already dark" and get auto-skipped.
+    // Probe native colors behind the curtain: strip the forced canvas colors, never the
+    // curtain, and never act on a single dark reading. A payment SPA that boots on a dark
+    // splash and swaps to a light app at ~700 ms read as "native dark" here, the engine was
+    // disabled, and the user saw the whole light app for ~600 ms before the recheck
+    // re-enabled the theme - the "white flash, then dark mode" report.
     if (currentConfig) {
-      removeEarlyBase();
-      detectedNativeDark = checkNativeDark();
+      removeEarlyColors();
+      const nativeDark = checkNativeDark();
+      const provisional = nativeDark && currentConfig.autoSkipDark === true;
+      detectedNativeDark = provisional ? false : nativeDark;
+      provisionalDark = provisional;
       applyFromConfig(currentConfig);
-      if (detectedNativeDark) scheduleNativeRecheck();
+      if (provisional || detectedNativeDark) scheduleNativeRecheck();
     }
     startRootThemeWatcher();
     if (engineActive) {
