@@ -220,6 +220,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // zero-area). A `class`/`open`/`hidden` flip later reveals them, so they must be re-audited
   // instead of staying locked out (white accordions, dropdowns, tab panels).
   let collapsedEls = new WeakSet();
+  // Elements that already carry OUR background-colour guard. Text carriers are re-checked on
+  // every pass, so without this the same row would re-intern its guard (and re-write the
+  // attribute) on every slice.
+  let bgGuardedEls = new WeakSet();
   const pendingRevealEls = new Set();
   let revealTimer = 0;
   let auditQueue = [];
@@ -321,6 +325,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   const EARLY_NAME_RE = /^__vsp=(rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|#[0-9a-f]{3,6})$/i;
   let earlyBaseEl = null;
   let earlyBaseObs = null;
+  // The curtain is armed once per document, at document_start, and dropped exactly once.
+  // Re-arming it later (after the engine or a skip decision removed the early base) would
+  // black out a page that is already painted.
+  let curtainDropped = false;
+  let curtainTimer = 0;
+  const CURTAIN_MAX_MS = 1200;
 
   function validEarlyColor(v) {
     return Boolean(v && (/^#[0-9a-f]{3,6}$/i.test(v) || /^rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)$/.test(v)));
@@ -384,15 +394,38 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     st.id = EARLY_BASE_ID;
     // #121212 is Chrome's own dark canvas: between smart (#1b1c1d) and OLED (#0a0a0b),
     // so the first frame never snaps visibly when no cached tone exists yet.
-    st.textContent = `:root{color-scheme:dark!important}html,body{background-color:var(--vsp-base,#121212)!important}`;
+    // The `data-vsp-c` curtain covers the viewport until the first audit pass has guarded
+    // the visible tree: it is the only way to keep a page that paints `main` white 250 ms
+    // after its shell from showing that white band at all. Pseudo-element, so it steals no
+    // node from the page, and `pointer-events:none` keeps clicks working while it fades.
+    st.textContent = `:root{color-scheme:dark!important}` +
+      `html,body{background-color:var(--vsp-base,#121212)!important}` +
+      `html[data-vsp-c]::after{content:"";position:fixed;inset:0;background:var(--vsp-base,#121212);` +
+      `z-index:2147483646;pointer-events:none}`;
     (root.head || root).appendChild(st);
     earlyBaseEl = st;
+    if (!curtainDropped) {
+      try { root.setAttribute("data-vsp-c", "1"); } catch { /* ignore */ }
+      if (!curtainTimer) curtainTimer = setTimeout(dropCurtain, CURTAIN_MAX_MS);
+    }
+  }
+
+  function dropCurtain() {
+    curtainDropped = true;
+    if (curtainTimer) { clearTimeout(curtainTimer); curtainTimer = 0; }
+    if (curtainPoll) { clearTimeout(curtainPoll); curtainPoll = 0; }
+    try {
+      const root = document.documentElement;
+      if (root && root.hasAttribute("data-vsp-c")) root.removeAttribute("data-vsp-c");
+    } catch { /* ignore */ }
+    if (engineActive) startLightWatch();
   }
 
   function removeEarlyBase() {
     if (earlyBaseObs) { earlyBaseObs.disconnect(); earlyBaseObs = null; }
     if (earlyBaseEl && earlyBaseEl.parentNode) earlyBaseEl.remove();
     earlyBaseEl = null;
+    dropCurtain();
   }
 
   // ---------- Fast CSSOM Extractor (for same-origin <link> & runtime CSS-in-JS sheets) ----------
@@ -682,12 +715,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         setSheetText(rec.outSheet, rec.mediaWrap ? `@media ${rec.mediaWrap}{${rec.css}}` : rec.css);
         if (engineActive) {
           if (rec.css && !hadCss) {
-            const fbs = document.querySelectorAll("[data-v-fb],[data-v-fbb],[data-v-fba]");
-            for (let i = 0; i < fbs.length; i++) {
-              fbs[i].removeAttribute("data-v-fb");
-              fbs[i].removeAttribute("data-v-fbb");
-              fbs[i].removeAttribute("data-v-fba");
-            }
+            // The guard rules are still live and already carry the current palette, so the
+            // marks must stay: stripping them here left every guarded surface (Hepsiburada's
+            // full-page <main>) white until the re-audit walked back over it ~400 ms later.
             auditedEls = new WeakSet();
           }
           registerCssSvgUrls(rec.svgUrls);
@@ -1233,15 +1263,6 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     return out.length ? `@layer vsp-guard{${out.join("\n")}}` : "";
   }
 
-  let guardFlushTimer = 0;
-  function scheduleGuardFlush(delay = 80) {
-    if (guardFlushTimer) return;
-    guardFlushTimer = setTimeout(() => {
-      guardFlushTimer = 0;
-      flushGuardSheets();
-    }, delay);
-  }
-
   function resetGuardIndex() {
     guardIndex = new Map();
     guardCssMap = new Map();
@@ -1645,6 +1666,223 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     return true;
   }
 
+  // ---------- Late-Styled Surface Watch ----------
+  // A stylesheet can land after the one-shot audit pass: the page's own CSS paints a big
+  // surface white and no DOM mutation follows, so nothing re-queues it. The few large
+  // unguarded surfaces are re-checked on a short timer until they get a background guard.
+  const surfaceEls = new Set();
+  let surfaceTimer = 0;
+  let surfaceTicks = 0;
+  const bootAt = performance.now();
+  let lastSeedAt = 0;
+  function surfaceMinArea() {
+    return Math.max(12000, (window.innerWidth || 1280) * (window.innerHeight || 800) * 0.2);
+  }
+
+  function startSurfaceWatch() {
+    if (surfaceTimer) return;
+    surfaceTicks = 0;
+    surfaceTimer = setTimeout(recheckSurfaces, 70);
+  }
+
+  // Seed the watch from the app shells: the full-page container that a late stylesheet paints
+  // white is `main` / `#app` / a top-level wrapper, and the audit queue can be seconds behind.
+  function seedSurfaces() {
+    const b = document.body;
+    if (!b || !engineActive) return;
+    const minArea = surfaceMinArea();
+    const add = (el) => {
+      if (!el || el === b || el.hasAttribute("data-v-fb")) return;
+      let r;
+      try { r = el.getBoundingClientRect(); } catch { return; }
+      if (r.width * r.height >= minArea) surfaceEls.add(el);
+    };
+    const shells = b.querySelectorAll("main,[role=main],#app,#root,#__next,#__nuxt,body>div,body>section");
+    for (let i = 0; i < shells.length && i < 60; i++) add(shells[i]);
+    // Plus a shallow walk, so wrappers without a telling id/tag are covered too.
+    let visited = 0;
+    for (let i = 0; i < b.children.length && i < 30; i++) {
+      const el = b.children[i];
+      add(el);
+      for (let j = 0; j < el.children.length && j < 20; j++) { add(el.children[j]); visited++; }
+    }
+    if (surfaceEls.size > 0) startSurfaceWatch();
+  }
+
+  // ---------- Viewport light-patch sampler ----------
+  // DOM heuristics ("is this element audited?") kept missing the same failure class: a plate
+  // that the page paints AFTER we walked over it. This samples what actually hits the screen
+  // at a coarse grid and reports the element painting a light backdrop there, so the decision
+  // (lift the curtain / darken an unreadable strip) is based on the rendered result.
+  // Photos are never touched: only `background-color` plates are considered, never `url()`.
+  function sampleLightPatches(maxHits = 18) {
+    const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+    if (!document.body) return [];
+    const stepX = Math.max(40, Math.round(vw / 16)), stepY = Math.max(40, Math.round(vh / 10));
+    const out = [];
+    const seen = new Set();
+    for (let y = stepY >> 1; y < vh; y += stepY) {
+      for (let x = stepX >> 1; x < vw; x += stepX) {
+        let el = document.elementFromPoint(x, y);
+        if (!el || el.nodeType !== 1) continue;
+        let inkL = -1, plate = null, plateBg = "";
+        for (let d = 0; d < 8 && el && el.nodeType === 1; d++, el = el.parentElement) {
+          if (el === document.body || el === document.documentElement) break;
+          let cs;
+          try { cs = getComputedStyle(el); } catch { break; }
+          if (inkL < 0 && hasDirectText(el)) {
+            const ic = E.parseColor(cs.color);
+            if (ic && ic.a >= 0.3) inkL = E.rgbToOklab(ic.r, ic.g, ic.b)[0];
+          }
+          const c = E.parseColor(cs.backgroundColor);
+          if (c && c.a >= 0.16) {
+            const [L, , bb] = E.rgbToOklab(c.r, c.g, c.b);
+            if (L >= 0.62) { plate = el; plateBg = cs.backgroundColor; }
+            break; // first opaque backdrop is the one that paints
+          }
+        }
+        if (!plate || seen.has(plate) || plate.hasAttribute("data-v-fb")) continue;
+        seen.add(plate);
+        const r = plate.getBoundingClientRect();
+        out.push({ el: plate, bg: plateBg, inkL, area: Math.max(0, r.width) * Math.max(0, r.height) });
+        if (out.length >= maxHits) return out;
+      }
+    }
+    return out;
+  }
+
+  // Darkens sampled plates whose ink is light (unreadable light-on-light) or, with
+  // `mode` = "safe", every plate large enough to read as a white band. Photos are excluded
+  // by construction: only `background-color` plates are ever sampled.
+  function guardLightPatches(hits, mode = "ink") {
+    if (!hits || !hits.length) return 0;
+    const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
+    const writes = [];
+    let n = 0;
+    for (let i = 0; i < hits.length; i++) {
+      const h = hits[i];
+      if (!h.bg || !h.el.isConnected) continue;
+      if (mode === "ink" && !(h.inkL >= 0.5)) continue;
+      if (mode === "safe" && !(h.inkL >= 0.5) && h.area < vpArea * 0.04) continue;
+      const c = E.parseColor(h.bg);
+      if (!c || c.a < 0.16) continue;
+      const gid = internGuard(h.bg, "bg", "", "", "", false);
+      if (!gid) continue;
+      writes.push(h.el, "data-v-fb", gid);
+      bgGuardedEls.add(h.el);
+      n++;
+    }
+    if (n) {
+      flushGuardSheets();
+      commitWriteTriples(writes);
+    }
+    return n;
+  }
+
+  // Keeps the pre-audit curtain up until the sampled viewport has shown no large light plate
+  // for a stable window (or the hard cap fires), and darkens big plates in the meantime.
+  let curtainPoll = 0;
+  let curtainArmedAt = 0;
+  let lastBigPlateAt = 0;
+  function auditDrainCurtain() {
+    if (!curtainDropped) curtainTick();
+  }
+  function startCurtainPoll(delay = 60) {
+    if (curtainDropped || curtainPoll) return;
+    curtainPoll = setTimeout(curtainTick, delay);
+  }
+  function curtainTick() {
+    curtainPoll = 0;
+    if (curtainDropped) return;
+    if (!document.body) { curtainPoll = setTimeout(curtainTick, 50); return; }
+    if (!curtainArmedAt) curtainArmedAt = performance.now();
+    const now = performance.now();
+    const hits = sampleLightPatches();
+    const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
+    let big = false;
+    for (let i = 0; i < hits.length; i++) if (hits[i].area >= vpArea * 0.04) { big = true; break; }
+    if (big) { guardLightPatches(hits, "safe"); lastBigPlateAt = now; }
+    const stable = now - Math.max(lastBigPlateAt, curtainArmedAt);
+    // Never lift while the parser is still building: an empty shell samples "clean" and the
+    // page would then paint its own white layout in front of the user.
+    const parsing = document.readyState === "loading";
+    if (!big && !parsing && stable > 180 && now - curtainArmedAt > 240) { dropCurtain(); return; }
+    if (now - curtainArmedAt < CURTAIN_MAX_MS) curtainPoll = setTimeout(curtainTick, 60);
+    else dropCurtain();
+  }
+
+  // After the curtain is gone, keep sampling: SPA panels, accordions and late CSS chunks keep
+  // appearing, and an image that finishes decoding pushes everything below it down, which
+  // slides a white plate into the viewport that was not there when the curtain lifted. That
+  // last case is why the cadence starts fast (80 ms) right after the drop and only relaxes
+  // later, and why a layout shift triggers an immediate extra sample instead of waiting for
+  // the next tick: the white band in the hepsiburada hero lived exactly one frame (~90 ms).
+  let lightWatchTimer = 0;
+  let lightWatchTicks = 0;
+  let lightKickTimer = 0;
+  let lightShiftObs = null;
+  function lightWatchTick() {
+    lightWatchTimer = 0;
+    if (!engineActive || document.visibilityState === "hidden") { stopLightWatch(); return; }
+    if (guardLightPatches(sampleLightPatches(), "safe") > 0) {
+      // A guarded plate can unbalance a container above it: let the audit re-check the tree.
+      invalidateAudit(300);
+      scheduleViewportAudit(30, document.body, false);
+    }
+    const n = ++lightWatchTicks;
+    if (n < 12) lightWatchTimer = setTimeout(lightWatchTick, 80);
+    else if (n < 24) lightWatchTimer = setTimeout(lightWatchTick, 160);
+    else if (n < 40) lightWatchTimer = setTimeout(lightWatchTick, 320);
+  }
+  function kickLightWatch() {
+    if (!engineActive || curtainDropped === false || lightKickTimer) return;
+    lightKickTimer = setTimeout(() => { lightKickTimer = 0; if (!lightWatchTimer) lightWatchTick(); }, 45);
+  }
+  function startLightWatch() {
+    if (!lightShiftObs && typeof PerformanceObserver === "function") {
+      try {
+        lightShiftObs = new PerformanceObserver((list) => {
+          let big = false;
+          for (const e of list.getEntries()) if (!e.hadRecentInput && e.value > 0.004) { big = true; break; }
+          if (big) kickLightWatch();
+        });
+        lightShiftObs.observe({ type: "layout-shift", buffered: true });
+      } catch { lightShiftObs = null; }
+    }
+    if (lightWatchTimer || lightWatchTicks >= 40) return;
+    lightWatchTimer = setTimeout(lightWatchTick, 90);
+  }
+  function stopLightWatch() {
+    if (lightWatchTimer) { clearTimeout(lightWatchTimer); lightWatchTimer = 0; }
+    if (lightKickTimer) { clearTimeout(lightKickTimer); lightKickTimer = 0; }
+    if (lightShiftObs) { try { lightShiftObs.disconnect(); } catch { /* ignore */ } lightShiftObs = null; }
+    lightWatchTicks = 40;
+  }
+
+  function recheckSurfaces() {
+    surfaceTimer = 0;
+    if (!engineActive || surfaceEls.size === 0) return;
+    const writes = [];
+    for (const el of surfaceEls) {
+      if (!el.isConnected || el.hasAttribute("data-v-fb")) { surfaceEls.delete(el); continue; }
+      let r, cs;
+      try { r = el.getBoundingClientRect(); cs = getComputedStyle(el); } catch { surfaceEls.delete(el); continue; }
+      if (r.width * r.height < 12000) { surfaceEls.delete(el); continue; }
+      if (cs.display === "none" || cs.visibility === "hidden") { surfaceEls.delete(el); continue; }
+      const bgStr = cs.backgroundColor;
+      const bc = E.parseColor(bgStr);
+      if (!bc || bc.a < 0.16) continue; // still transparent: the stylesheet has not landed yet
+      const [bL, ba, bb] = E.rgbToOklab(bc.r, bc.g, bc.b);
+      const bC = Math.hypot(ba, bb);
+      if (bL < 0.62 || (bL < 0.72 && bC >= 0.115)) { surfaceEls.delete(el); continue; }
+      const gid = internGuard(bgStr, "bg", "", "", "", false);
+      if (gid) { writes.push(el, "data-v-fb", gid); bgGuardedEls.add(el); }
+    }
+    if (guardDirty) flushGuardSheets();
+    if (writes.length) commitWriteTriples(writes);
+    if (surfaceEls.size > 0 && ++surfaceTicks < 45) surfaceTimer = setTimeout(recheckSurfaces, 90);
+  }
+
   function runAuditSlice() {
     auditRaf = 0;
     if (!engineActive || auditQueue.length === 0) {
@@ -1705,6 +1943,17 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         continue;
       }
 
+      // Big or top-level unguarded surfaces are the ones that flash white when a stylesheet
+      // lands late. Depth-bounded so the watch stays a few dozen nodes, not every card.
+      if (rect && surfaceEls.size < 120 && !el.hasAttribute("data-v-fb") && rect.height >= 24) {
+        let depth = 0, p = el.parentElement;
+        while (p && p !== document.body && depth < 5) { depth++; p = p.parentElement; }
+        if (depth <= 3 || rect.width * rect.height >= surfaceMinArea()) {
+          surfaceEls.add(el);
+          startSurfaceWatch();
+        }
+      }
+
       // Queue children (pushed in reverse for natural top-to-bottom paint order)
       const kids = el.children;
       for (let i = kids.length - 1; i >= 0; i--) {
@@ -1715,7 +1964,15 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       // every pass so late-loading CSS-in-JS / SPA theme swaps can never leave dark ink on dark.
       const seen = auditedEls.has(el);
       const textish = FORM_TAGS.has(tag) || tag === "I" || !el.firstElementChild || hasDirectText(el);
-      if (seen && !textish) continue;
+      // A container is normally audited once. A stylesheet that lands AFTER that pass (CSS
+      // modules, async chunks) can still paint it white; as long as it carries no background
+      // guard, re-check the handful of large surfaces instead of trusting the one-shot mark.
+      let recheckBg = false;
+      if (seen && !textish) {
+        if (el.hasAttribute("data-v-fb") || !rect) continue;
+        if (rect.width * rect.height < 12000) continue;
+        recheckBg = true;
+      }
       if (rect && rect.width <= 0 && rect.height <= 0) {
         collapsedEls.add(el);
         continue;
@@ -1805,7 +2062,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       let textFillInk = "";
       const bgStr = cs.backgroundColor;
       const bgImg = cs.backgroundImage;
-      if (!seen && !hasMask) {
+      // Background colour is re-read on every pass for text carriers too. A late stylesheet
+      // that paints a filter row / list item white used to be invisible to us: the row was
+      // already "seen", so only the ink was re-checked, which kept the label light -> the
+      // exact light-on-white strip from the sahibinden filter panel. Borders, shadows and
+      // pseudo plates stay layout-pass-only work (they never change on a re-check).
+      const bgRecheck = !seen || recheckBg || (textish && !bgGuardedEls.has(el));
+      if (bgRecheck && !hasMask) {
       if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent") {
         const bc = E.parseColor(bgStr);
         if (bc && bc.a >= 0.16) {
@@ -1820,7 +2083,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       }
 
       // Catch glaring white / bright-gray borders (`#737373`, `#d4d4d4`, lifted `currentColor`, `<hr>`, `divide-y`) on ALL visible elements!
-      if (!isRootContainer) {
+      if ((!seen || recheckBg) && !isRootContainer) {
         const maxBdL = tokens.borderL + 0.12;
         const sidePairs = [
           [cs.borderTopWidth, cs.borderTopStyle, cs.borderTopColor],
@@ -1858,7 +2121,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       }
 
       // 2. ::before / ::after white card overlays, 16x16 custom checkboxes & dark icon-font glyphs
-      if (!isRootContainer && w >= 10 && h >= 10) {
+      if ((!seen || recheckBg) && !isRootContainer && w >= 10 && h >= 10) {
         for (const [pseudo, attr] of [["::before", "data-v-fbb"], ["::after", "data-v-fba"]]) {
           const ps = getComputedStyle(el, pseudo);
           if (!ps || !ps.content || ps.content === "none" || ps.content === "normal") continue;
@@ -1971,6 +2234,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         // Never escalate merely because the guard id is unchanged: inherited `-webkit-text-fill-color`
         // on a container overrides a child's own white `color` (red login pill: 2.88:1).
         const gid = internGuard(fbBg, rRole, fbBgImg, fbFg, fbBd, false, fbShadow, "", fbBdMask || 15);
+        if (fbBg) bgGuardedEls.add(el);
         if (fbBg && el.style && el.style.getPropertyPriority("background-color") === "important") {
           const nb = E.transformColor(fbBg, rRole, tokens, false);
           if (nb) writes.push(el, "__inlBg", nb);
@@ -1985,13 +2249,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
 
     // ===== PHASE 2: WRITE ONLY (ONE SINGLE BATCHED STYLE UPDATE -> 0 FORCED RECALCS!) =====
-    // Batch guard-rule replays: replacing the whole adopted sheet invalidates style for the
-    // entire document. One replay per ~80 ms instead of one per audit slice keeps first-paint
-    // style recalcs near zero without delaying the first visible batch.
-    if (guardDirty) {
-      if (auditQueue.length > 0) scheduleGuardFlush(80);
-      else flushGuardSheets();
-    }
+    // Guard rules MUST be live before the attributes land: an element carrying `data-v-fb`
+    // whose rule is still queued for the 80 ms flush paints its original white until then.
+    if (guardDirty) flushGuardSheets();
     commitWriteTriples(writes);
 
     for (let i = 0; i < svgWrites.length; i++) {
@@ -2008,6 +2268,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
     if (auditQueue.length > 0 && engineActive) {
       auditRaf = requestAnimationFrame(runAuditSlice);
+    } else if (!curtainDropped && performance.now() - bootAt > 90) {
+      // First complete pass over the visible tree is written and the guard sheet is live.
+      // Lift the curtain once the sampled viewport has stayed free of large light plates
+      // (hard cap: CURTAIN_MAX_MS).
+      auditDrainCurtain();
     }
   }
 
@@ -2204,6 +2469,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           }
         }
         pendingSubtrees.clear();
+      }
+      // Hydration swaps the app shell wholesale (a new <main>), so a seed from an earlier
+      // node is dead by the time its stylesheet paints it white. Re-seed on real DOM churn,
+      // throttled, and only while the first seconds of the page's life are still running.
+      if (performance.now() - bootAt < 8000 && performance.now() - lastSeedAt > 250) {
+        lastSeedAt = performance.now();
+        seedSurfaces();
       }
     };
 
@@ -2473,6 +2745,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       m.removeAttribute("data-v-img");
       m.removeAttribute("data-v-img-key");
     }
+    // Marks are gone, so the guards are gone: forget which rows were background-guarded or a
+    // later re-enable would trust a guard that no longer paints.
+    bgGuardedEls = new WeakSet();
+    if (scope === document) stopLightWatch();
     const imgs = scope.querySelectorAll("img[data-v-orig-src]");
     for (let i = 0; i < imgs.length; i++) {
       const o = imgs[i].getAttribute("data-v-orig-src");
@@ -2585,6 +2861,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
     if (mode === "smart" || mode === "oled") {
       engineActive = true;
+      // The curtain poll must start as soon as the engine owns the page: on heavy hydration
+      // sites the audit queue drains a second later, and waiting for it held the curtain far
+      // longer than the white plate itself lived.
+      startCurtainPoll(70);
       // Attach coreSheet immediately at document_start -> 0 ms white flash!
       if (document.readyState === "loading") {
         applyAdoptedList(document, [coreSheet]);
@@ -2697,6 +2977,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
     startRootThemeWatcher();
     if (engineActive) {
+      seedSurfaces();
+      startCurtainPoll(80);
+      // Hydration replaces the shell at unpredictable times: re-seed a few times instead of
+      // trusting the DOM shape that existed at DOMContentLoaded.
+      for (const d of [160, 420, 900, 1700]) {
+        setTimeout(() => { if (engineActive) seedSurfaces(); }, d);
+      }
       syncStylesheets();
       startObserver();
     }
