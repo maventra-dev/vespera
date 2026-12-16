@@ -1880,16 +1880,25 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // Darkens sampled plates whose ink is light (unreadable light-on-light) or, with
   // `mode` = "safe", every plate large enough to read as a white band. Photos are excluded
   // by construction: media elements are never sampled and only CSS plates are rewritten.
+  // Total light area a sample pass found. Several small white plates (filter section
+  // headers, chips, list separators) added up paint as much white as one big plate, so
+  // "big" is a budget across hits, not a per-element test.
+  function lightHitsTotalArea(hits) {
+    let a = 0;
+    for (let i = 0; i < hits.length; i++) a += hits[i].area || 0;
+    return a;
+  }
   function guardLightPatches(hits, mode = "ink") {
     if (!hits || !hits.length) return 0;
     const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
+    const bigTotal = mode === "safe" && lightHitsTotalArea(hits) >= vpArea * 0.04;
     const writes = [];
     let n = 0;
     for (let i = 0; i < hits.length; i++) {
       const h = hits[i];
       if ((!h.bg && !h.bgImg) || !h.el.isConnected) continue;
       if (mode === "ink" && !(h.inkL >= 0.5)) continue;
-      if (mode === "safe" && !(h.inkL >= 0.5) && h.area < vpArea * 0.04) continue;
+      if (mode === "safe" && !(h.inkL >= 0.5) && h.area < vpArea * 0.04 && !bigTotal) continue;
       if (h.bg) { const c = E.parseColor(h.bg); if (!c || c.a < 0.16) continue; }
       const gid = internGuard(h.bg || "", h.role || "bg", h.bgImg || "", "", "", false);
       if (!gid) continue;
@@ -2017,14 +2026,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     const now = performance.now();
     const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
     let hits = sampleLightPatches();
-    let big = false;
-    for (let i = 0; i < hits.length; i++) if (hits[i].area >= vpArea * 0.04) { big = true; break; }
+    let big = lightHitsTotalArea(hits) >= vpArea * 0.04;
     if (big) {
       guardLightPatches(hits, "safe");
       lastBigPlateAt = now;
       hits = sampleLightPatches();
-      big = false;
-      for (let i = 0; i < hits.length; i++) if (hits[i].area >= vpArea * 0.04) { big = true; break; }
+      big = lightHitsTotalArea(hits) >= vpArea * 0.04;
     }
     const stable = now - Math.max(lastBigPlateAt, curtainArmedAt);
     // Two independent reasons to keep it up: the parser is still building (an empty shell
@@ -2067,8 +2074,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (!engineActive || !earlyBaseEl) { if (r) r.removeAttribute("data-vsp-c"); return; }
       const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
       const hits = sampleLightPatches();
-      let big = false;
-      for (let i = 0; i < hits.length; i++) if (hits[i].area >= vpArea * 0.04) { big = true; break; }
+      const big = lightHitsTotalArea(hits) >= vpArea * 0.04;
       if (big) guardLightPatches(hits, "safe");
       if (big && performance.now() < flashCoverUntil) { flashCoverTimer = setTimeout(tick, 60); return; }
       if (r) r.removeAttribute("data-vsp-c");
@@ -2081,8 +2087,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     const hits = sampleLightPatches();
     if (!hits.length) return 0;
     const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
-    let big = false;
-    for (let i = 0; i < hits.length; i++) if (hits[i].area >= vpArea * 0.04) { big = true; break; }
+    const big = lightHitsTotalArea(hits) >= vpArea * 0.04;
     const n = guardLightPatches(hits, "safe");
     if (n > 0) {
       // A guarded plate can unbalance a container above it: let the audit re-check the tree.
@@ -2091,8 +2096,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
     if (big) {
       const again = sampleLightPatches();
-      let left = false;
-      for (let i = 0; i < again.length; i++) if (again[i].area >= vpArea * 0.04) { left = true; break; }
+      const left = lightHitsTotalArea(again) >= vpArea * 0.04;
       if (left) coverFlash();
     }
     return n;
