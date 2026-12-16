@@ -234,6 +234,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let interactTimer = 0;
   let resizeTimer = 0;
   let mutObserver = null;
+  const MUT_OBS_OPTS = {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["style", "rel", "media", "disabled", "href", "src", "class", "hidden", "open", "aria-expanded", "aria-hidden"]
+  };
   const pendingInlineEls = new Set();
   const pendingSubtrees = new Set();
   let mutFlushTimer = 0;
@@ -330,7 +336,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // black out a page that is already painted.
   let curtainDropped = false;
   let curtainTimer = 0;
-  const CURTAIN_MAX_MS = 1200;
+  // The curtain stays up while the parser is still loading or the page has not rendered any
+  // content yet; 4 s is only the safety cap for an app that never renders.
+  const CURTAIN_MAX_MS = 4000;
 
   function validEarlyColor(v) {
     return Boolean(v && (/^#[0-9a-f]{3,6}$/i.test(v) || /^rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)$/.test(v)));
@@ -1023,6 +1031,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       invalidateAudit(400);
       scheduleViewportAudit(25, document.body, false);
     }
+    // A stylesheet arriving (or being re-applied) can reveal white panels without any DOM
+    // mutation; re-sample in the coming frame so the reveal never gets painted light.
+    kickLightWatch();
   }
 
   function scheduleSheetSync(delay = 120) {
@@ -1110,6 +1121,22 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (guardMap.size > 0) setSheetText(sr.__vspGuard, buildGuardCss(true));
     applyAdoptedList(sr, [sr.__vspMain, sr.__vspGuard]);
 
+    // Shadow roots fill in asynchronously (a consent widget attaches its root empty, then
+    // injects its <style> + markup a task later). Without observing the root itself the
+    // first paint of that content is white and nothing re-syncs until an unrelated event.
+    if (mutObserver && !sr.__vspObs) {
+      sr.__vspObs = true;
+      try { mutObserver.observe(sr, MUT_OBS_OPTS); } catch { /* ignore */ }
+    }
+    // Animation events are not composed: a keyframe inside a shadow root never reaches a
+    // document-level listener, so the root needs its own capture listeners.
+    if (!sr.__vspAnimObs) {
+      sr.__vspAnimObs = true;
+      try {
+        sr.addEventListener("animationstart", (ev) => guardCssEffect(ev.target), true);
+        sr.addEventListener("transitionrun", (ev) => guardCssEffect(ev.target), true);
+      } catch { /* ignore */ }
+    }
     scanInlineAttrs(sr);
     scheduleViewportAudit(25, sr, false);
   }
@@ -1714,37 +1741,93 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // that the page paints AFTER we walked over it. This samples what actually hits the screen
   // at a coarse grid and reports the element painting a light backdrop there, so the decision
   // (lift the curtain / darken an unreadable strip) is based on the rendered result.
-  // Photos are never touched: only `background-color` plates are considered, never `url()`.
+  // Photos are never touched: `img/video/canvas/svg/iframe` end the walk (their pixels are the
+  // site's content), and only CSS plates (background-color, or a light CSS gradient with no
+  // url() layer) are ever returned.
+  const MEDIA_TAGS = new Set(["IMG", "VIDEO", "CANVAS", "IFRAME", "PICTURE", "OBJECT", "EMBED"]);
+  // `document.elementFromPoint` retargets to the shadow host, so a white plate inside an open
+  // shadow root (consent widgets, web components) is invisible to the sampler. Descend into
+  // the open root at the same point, and let the ancestor walk cross the shadow boundary.
+  function deepElementFromPoint(x, y) {
+    let el = document.elementFromPoint(x, y);
+    for (let hop = 0; hop < 8 && el && el.shadowRoot; hop++) {
+      let inner = null;
+      try { inner = el.shadowRoot.elementFromPoint(x, y); } catch { break; }
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  }
+  function parentAcrossShadow(el) {
+    if (el.parentElement) return el.parentElement;
+    let rn = null;
+    try { rn = el.getRootNode ? el.getRootNode() : null; } catch { return null; }
+    return rn && rn.nodeType === 11 && rn.host ? rn.host : null;
+  }
+  function lightGradient(bgi) {
+    if (!bgi || bgi === "none" || /url\(/i.test(bgi) || !/gradient\(/i.test(bgi)) return false;
+    const stops = bgi.match(/rgba?\([^)]+\)|#[0-9a-f]{3,8}\b/gi) || [];
+    let anyOpaque = false;
+    for (let i = 0; i < stops.length; i++) {
+      const sc = E.parseColor(stops[i]);
+      if (!sc || sc.a < 0.16) continue;
+      anyOpaque = true;
+      if (E.rgbToOklab(sc.r, sc.g, sc.b)[0] < 0.58) return false;
+    }
+    return anyOpaque;
+  }
   function sampleLightPatches(maxHits = 18) {
     const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
     if (!document.body) return [];
-    const stepX = Math.max(40, Math.round(vw / 16)), stepY = Math.max(40, Math.round(vh / 10));
+    const rootEl = document.documentElement;
+    const stepX = Math.max(40, Math.ceil(vw / 8)), stepY = Math.max(32, Math.ceil(vh / 24));
     const out = [];
     const seen = new Set();
     for (let y = stepY >> 1; y < vh; y += stepY) {
       for (let x = stepX >> 1; x < vw; x += stepX) {
-        let el = document.elementFromPoint(x, y);
+        let el = deepElementFromPoint(x, y);
         if (!el || el.nodeType !== 1) continue;
-        let inkL = -1, plate = null, plateBg = "";
-        for (let d = 0; d < 8 && el && el.nodeType === 1; d++, el = el.parentElement) {
-          if (el === document.body || el === document.documentElement) break;
+        let inkL = -1, plate = null, plateBg = "", plateImg = "", plateRole = "bg";
+        for (let d = 0; d < 16 && el && el.nodeType === 1; d++, el = parentAcrossShadow(el)) {
+          const tag = el.tagName;
+          if (MEDIA_TAGS.has(tag) || el instanceof SVGElement) break; // media: never a plate
           let cs;
           try { cs = getComputedStyle(el); } catch { break; }
-          if (inkL < 0 && hasDirectText(el)) {
+          if (el === rootEl) {
+            // The root paints the canvas; guard `body` (a real descendant) for it.
+            const hc = E.parseColor(cs.backgroundColor);
+            if (hc && hc.a >= 0.16 && E.rgbToOklab(hc.r, hc.g, hc.b)[0] >= 0.62) {
+              plate = document.body || el; plateBg = cs.backgroundColor; plateRole = "bg-canvas";
+            }
+            break;
+          }
+          if (inkL < 0 && el !== document.body && hasDirectText(el)) {
             const ic = E.parseColor(cs.color);
             if (ic && ic.a >= 0.3) inkL = E.rgbToOklab(ic.r, ic.g, ic.b)[0];
           }
+          const isBody = el === document.body;
           const c = E.parseColor(cs.backgroundColor);
-          if (c && c.a >= 0.16) {
-            const [L, , bb] = E.rgbToOklab(c.r, c.g, c.b);
-            if (L >= 0.62) { plate = el; plateBg = cs.backgroundColor; }
+          const opaque = c && c.a >= 0.16;
+          const bgi = cs.backgroundImage;
+          const grad = lightGradient(bgi);
+          if (opaque) {
+            if (E.rgbToOklab(c.r, c.g, c.b)[0] >= 0.62) {
+              plate = el; plateBg = cs.backgroundColor; plateImg = grad ? bgi : "";
+              plateRole = isBody ? "bg-canvas" : "bg";
+            }
             break; // first opaque backdrop is the one that paints
+          }
+          if (grad && bgi && bgi !== "none") {
+            plate = el; plateBg = ""; plateImg = bgi; plateRole = isBody ? "bg-canvas" : "bg";
+            break;
           }
         }
         if (!plate || seen.has(plate) || plate.hasAttribute("data-v-fb")) continue;
         seen.add(plate);
-        const r = plate.getBoundingClientRect();
-        out.push({ el: plate, bg: plateBg, inkL, area: Math.max(0, r.width) * Math.max(0, r.height) });
+        let area;
+        if (plate === document.body || plate === rootEl) area = vw * vh;
+        else { const r = plate.getBoundingClientRect(); area = Math.max(0, r.width) * Math.max(0, r.height); }
+        out.push({ el: plate, bg: plateBg, bgImg: plateImg, role: plateRole, inkL, area });
         if (out.length >= maxHits) return out;
       }
     }
@@ -1753,7 +1836,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   // Darkens sampled plates whose ink is light (unreadable light-on-light) or, with
   // `mode` = "safe", every plate large enough to read as a white band. Photos are excluded
-  // by construction: only `background-color` plates are ever sampled.
+  // by construction: media elements are never sampled and only CSS plates are rewritten.
   function guardLightPatches(hits, mode = "ink") {
     if (!hits || !hits.length) return 0;
     const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
@@ -1761,12 +1844,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     let n = 0;
     for (let i = 0; i < hits.length; i++) {
       const h = hits[i];
-      if (!h.bg || !h.el.isConnected) continue;
+      if ((!h.bg && !h.bgImg) || !h.el.isConnected) continue;
       if (mode === "ink" && !(h.inkL >= 0.5)) continue;
       if (mode === "safe" && !(h.inkL >= 0.5) && h.area < vpArea * 0.04) continue;
-      const c = E.parseColor(h.bg);
-      if (!c || c.a < 0.16) continue;
-      const gid = internGuard(h.bg, "bg", "", "", "", false);
+      if (h.bg) { const c = E.parseColor(h.bg); if (!c || c.a < 0.16) continue; }
+      const gid = internGuard(h.bg || "", h.role || "bg", h.bgImg || "", "", "", false);
       if (!gid) continue;
       writes.push(h.el, "data-v-fb", gid);
       bgGuardedEls.add(h.el);
@@ -1779,8 +1861,101 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     return n;
   }
 
-  // Keeps the pre-audit curtain up until the sampled viewport has shown no large light plate
-  // for a stable window (or the hard cap fires), and darkens big plates in the meantime.
+  // CSS animations and transitions repaint an element without any DOM mutation to react
+  // to: a keyframe rule in a stylesheet we do not own can drive an already-audited dark
+  // block to white. `animationstart` / `transitionrun` fire as the effect is created, so
+  // we read its keyframes, cancel the effect and write the guard before it paints light.
+  // A running transition outranks even `!important` author declarations, which is why the
+  // effect is cancelled instead of only being overridden.
+  function colorLum(str) {
+    if (!str) return -1;
+    const sc = E.parseColor(str);
+    if (!sc || sc.a < 0.16) return -1;
+    return E.rgbToOklab(sc.r, sc.g, sc.b)[0];
+  }
+  function guardCssEffect(el) {
+    if (!engineActive || !el || el.nodeType !== 1 || !el.isConnected) return;
+    let anims = [];
+    try { anims = el.getAnimations(); } catch { return; }
+    let lightBg = "", plate = null, plateRole = "bg", plateImg = "";
+    for (let i = 0; i < anims.length; i++) {
+      let kfs = [];
+      try { kfs = anims[i].effect && anims[i].effect.getKeyframes ? anims[i].effect.getKeyframes() : []; } catch { kfs = []; }
+      for (let k = 0; k < kfs.length; k++) {
+        const kf = kfs[k];
+        if (kf.backgroundColor && colorLum(kf.backgroundColor) >= 0.62 && !lightBg) lightBg = kf.backgroundColor;
+        if (kf.background) {
+          const cols = String(kf.background).match(/rgba?\([^)]+\)|#[0-9a-f]{3,8}\b/ig) || [];
+          for (let q = 0; q < cols.length; q++) if (colorLum(cols[q]) >= 0.62 && !lightBg) lightBg = cols[q];
+        }
+      }
+    }
+    // A reveal (opacity / transform / filter / clip-path) can also expose a light block
+    // that was invisible while the audit walked past it: look at what the element (or its
+    // nearest opaque ancestor) is actually painting.
+    let cur = el;
+    const rootEl = document.documentElement;
+    for (let d = 0; d < 14 && cur && cur.nodeType === 1; d++, cur = parentAcrossShadow(cur)) {
+      if (MEDIA_TAGS.has(cur.tagName) || cur instanceof SVGElement) break;
+      let cs; try { cs = getComputedStyle(cur); } catch { break; }
+      if (cur === rootEl) {
+        const hc = E.parseColor(cs.backgroundColor);
+        if (hc && hc.a >= 0.16 && E.rgbToOklab(hc.r, hc.g, hc.b)[0] >= 0.62) { plate = document.body || cur; plateRole = "bg-canvas"; }
+        break;
+      }
+      const c = E.parseColor(cs.backgroundColor);
+      if (c && c.a >= 0.16) {
+        if (E.rgbToOklab(c.r, c.g, c.b)[0] >= 0.62) { plate = cur; plateRole = cur === document.body ? "bg-canvas" : "bg"; if (!lightBg) lightBg = cs.backgroundColor; }
+        break;
+      }
+      if (lightGradient(cs.backgroundImage)) { plate = cur; plateRole = cur === document.body ? "bg-canvas" : "bg"; plateImg = cs.backgroundImage; break; }
+    }
+    if (!lightBg && !plateImg) return;
+    for (let i = 0; i < anims.length; i++) { try { anims[i].cancel(); } catch { /* ignore */ } }
+    const target = plate || el;
+    const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
+    let area = vpArea;
+    if (target !== document.body && target !== rootEl) {
+      const r = target.getBoundingClientRect();
+      area = Math.max(0, r.width) * Math.max(0, r.height);
+    }
+    if (!plateImg && area < vpArea * 0.01) return; // a tiny pill animating light is not a plate
+    const gid = internGuard(plateImg ? "" : lightBg, plateRole, plateImg, "", "", false);
+    if (!gid) return;
+    flushGuardSheets();
+    target.setAttribute("data-v-fb", gid);
+    bgGuardedEls.add(target);
+  }
+  document.addEventListener("animationstart", (ev) => guardCssEffect(ev.target), true);
+  document.addEventListener("transitionrun", (ev) => guardCssEffect(ev.target), true);
+
+  // True once the page has actually rendered something: text, a media/control box or a
+  // viewport-sized container. An empty SPA shell (`<div id=app></div>`) returns false, so the
+  // curtain is not lifted a second before the app paints its white layout.
+  function pageHasVisibleContent() {
+    const b = document.body;
+    if (!b) return false;
+    if (document.readyState === "loading") return false;
+    try {
+      const txt = b.innerText;
+      if (txt && txt.trim().length > 0) return true;
+      const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+      const media = b.querySelectorAll("img,video,canvas,svg,input,button,select,textarea");
+      for (let i = 0; i < media.length && i < 30; i++) {
+        const r = media[i].getBoundingClientRect();
+        if (r.width >= 8 && r.height >= 8) return true;
+      }
+      for (let i = 0; i < b.children.length && i < 40; i++) {
+        const r = b.children[i].getBoundingClientRect();
+        if (r.width * r.height >= vw * vh * 0.05) return true;
+      }
+    } catch { /* ignore */ }
+    return false;
+  }
+
+  // Keeps the pre-audit curtain up until the page has rendered real content AND the sampled
+  // viewport has stayed clean for a stable window (or the hard cap fires), and darkens big
+  // plates in the meantime.
   let curtainPoll = 0;
   let curtainArmedAt = 0;
   let lastBigPlateAt = 0;
@@ -1797,46 +1972,104 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (!document.body) { curtainPoll = setTimeout(curtainTick, 50); return; }
     if (!curtainArmedAt) curtainArmedAt = performance.now();
     const now = performance.now();
-    const hits = sampleLightPatches();
     const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
+    let hits = sampleLightPatches();
     let big = false;
     for (let i = 0; i < hits.length; i++) if (hits[i].area >= vpArea * 0.04) { big = true; break; }
-    if (big) { guardLightPatches(hits, "safe"); lastBigPlateAt = now; }
+    if (big) {
+      guardLightPatches(hits, "safe");
+      lastBigPlateAt = now;
+      hits = sampleLightPatches();
+      big = false;
+      for (let i = 0; i < hits.length; i++) if (hits[i].area >= vpArea * 0.04) { big = true; break; }
+    }
     const stable = now - Math.max(lastBigPlateAt, curtainArmedAt);
-    // Never lift while the parser is still building: an empty shell samples "clean" and the
-    // page would then paint its own white layout in front of the user.
-    const parsing = document.readyState === "loading";
-    if (!big && !parsing && stable > 180 && now - curtainArmedAt > 240) { dropCurtain(); return; }
+    // Two independent reasons to keep it up: the parser is still building (an empty shell
+    // samples "clean" and the app then paints white 3 s later on a slow phone), or the page
+    // has finished parsing but its app has not rendered any content yet.
+    const ready = document.readyState !== "loading" && pageHasVisibleContent();
+    if (!big && ready && stable > 220 && now - curtainArmedAt > 260) { dropCurtain(); return; }
     if (now - curtainArmedAt < CURTAIN_MAX_MS) curtainPoll = setTimeout(curtainTick, 60);
     else dropCurtain();
   }
 
-  // After the curtain is gone, keep sampling: SPA panels, accordions and late CSS chunks keep
-  // appearing, and an image that finishes decoding pushes everything below it down, which
-  // slides a white plate into the viewport that was not there when the curtain lifted. That
-  // last case is why the cadence starts fast (80 ms) right after the drop and only relaxes
-  // later, and why a layout shift triggers an immediate extra sample instead of waiting for
-  // the next tick: the white band in the hepsiburada hero lived exactly one frame (~90 ms).
+  // After the curtain is gone, keep sampling for the life of the page: SPA panels, accordions
+  // and late CSS chunks keep appearing, and on a slow phone the app's first render can land
+  // seconds after DOMContentLoaded. A white plate that is painted by a JS task is caught by
+  // the mutation-triggered rAF sample BEFORE the browser paints that frame (guard writes and
+  // the sheet flush happen synchronously inside the frame callback). The timer chain is the
+  // backstop for CSS-driven changes that fire no mutation we listen to.
   let lightWatchTimer = 0;
   let lightWatchTicks = 0;
-  let lightKickTimer = 0;
+  let lightWatchRaf = 0;
   let lightShiftObs = null;
-  function lightWatchTick() {
-    lightWatchTimer = 0;
-    if (!engineActive || document.visibilityState === "hidden") { stopLightWatch(); return; }
-    if (guardLightPatches(sampleLightPatches(), "safe") > 0) {
+  let flashCoverUntil = 0;
+  let flashCoverTimer = 0;
+
+  // Re-arm the opaque cover when a big light plate survives the guard pass (e.g. it can only
+  // be fixed by the audit slice). The cover is dark, never white, and lifts as soon as the
+  // viewport samples clean again (hard limit 700 ms, then the guard has had its chance).
+  function coverFlash() {
+    const root = document.documentElement;
+    if (!root || !engineActive || !earlyBaseEl) return;
+    if (!root.hasAttribute("data-vsp-c")) root.setAttribute("data-vsp-c", "1");
+    flashCoverUntil = performance.now() + 700;
+    if (flashCoverTimer) return;
+    const tick = () => {
+      flashCoverTimer = 0;
+      const r = document.documentElement;
+      if (!engineActive || !earlyBaseEl) { if (r) r.removeAttribute("data-vsp-c"); return; }
+      const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
+      const hits = sampleLightPatches();
+      let big = false;
+      for (let i = 0; i < hits.length; i++) if (hits[i].area >= vpArea * 0.04) { big = true; break; }
+      if (big) guardLightPatches(hits, "safe");
+      if (big && performance.now() < flashCoverUntil) { flashCoverTimer = setTimeout(tick, 60); return; }
+      if (r) r.removeAttribute("data-vsp-c");
+    };
+    flashCoverTimer = setTimeout(tick, 70);
+  }
+
+  function lightWatchSample() {
+    if (!engineActive) return 0;
+    const hits = sampleLightPatches();
+    if (!hits.length) return 0;
+    const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
+    let big = false;
+    for (let i = 0; i < hits.length; i++) if (hits[i].area >= vpArea * 0.04) { big = true; break; }
+    const n = guardLightPatches(hits, "safe");
+    if (n > 0) {
       // A guarded plate can unbalance a container above it: let the audit re-check the tree.
       invalidateAudit(300);
       scheduleViewportAudit(30, document.body, false);
     }
-    const n = ++lightWatchTicks;
-    if (n < 12) lightWatchTimer = setTimeout(lightWatchTick, 80);
-    else if (n < 24) lightWatchTimer = setTimeout(lightWatchTick, 160);
-    else if (n < 40) lightWatchTimer = setTimeout(lightWatchTick, 320);
+    if (big) {
+      const again = sampleLightPatches();
+      let left = false;
+      for (let i = 0; i < again.length; i++) if (again[i].area >= vpArea * 0.04) { left = true; break; }
+      if (left) coverFlash();
+    }
+    return n;
   }
+  function lightWatchSampleRaf() {
+    lightWatchRaf = 0;
+    if (!engineActive || !curtainDropped) return;
+    if (document.visibilityState === "hidden") return;
+    lightWatchSample();
+  }
+  function lightWatchTick() {
+    lightWatchTimer = 0;
+    if (!engineActive) { stopLightWatch(); return; }
+    if (document.visibilityState !== "hidden") lightWatchSample();
+    const n = ++lightWatchTicks;
+    const hidden = document.visibilityState === "hidden";
+    const d = hidden ? 800 : n < 30 ? 80 : n < 80 ? 160 : n < 150 ? 320 : 800;
+    lightWatchTimer = setTimeout(lightWatchTick, d);
+  }
+  // DOM mutation / layout shift hook: sample in the coming frame, before it is painted.
   function kickLightWatch() {
-    if (!engineActive || curtainDropped === false || lightKickTimer) return;
-    lightKickTimer = setTimeout(() => { lightKickTimer = 0; if (!lightWatchTimer) lightWatchTick(); }, 45);
+    if (!engineActive || !curtainDropped || lightWatchRaf) return;
+    lightWatchRaf = requestAnimationFrame(lightWatchSampleRaf);
   }
   function startLightWatch() {
     if (!lightShiftObs && typeof PerformanceObserver === "function") {
@@ -1849,14 +2082,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         lightShiftObs.observe({ type: "layout-shift", buffered: true });
       } catch { lightShiftObs = null; }
     }
-    if (lightWatchTimer || lightWatchTicks >= 40) return;
-    lightWatchTimer = setTimeout(lightWatchTick, 90);
+    if (lightWatchTimer || lightWatchRaf) return;
+    lightWatchTimer = setTimeout(lightWatchTick, 80);
   }
   function stopLightWatch() {
     if (lightWatchTimer) { clearTimeout(lightWatchTimer); lightWatchTimer = 0; }
-    if (lightKickTimer) { clearTimeout(lightKickTimer); lightKickTimer = 0; }
+    if (lightWatchRaf) { cancelAnimationFrame(lightWatchRaf); lightWatchRaf = 0; }
+    if (flashCoverTimer) { clearTimeout(flashCoverTimer); flashCoverTimer = 0; }
+    try { const r = document.documentElement; if (r && r.hasAttribute("data-vsp-c")) r.removeAttribute("data-vsp-c"); } catch { /* ignore */ }
     if (lightShiftObs) { try { lightShiftObs.disconnect(); } catch { /* ignore */ } lightShiftObs = null; }
-    lightWatchTicks = 40;
+    lightWatchTicks = 0;
   }
 
   function recheckSurfaces() {
@@ -2483,9 +2718,37 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (!engineActive) return;
       let needSync = false;
       let addedEl = false;
+      let shadowDirty = null;
 
       for (let i = 0; i < list.length; i++) {
         const m = list[i];
+        // A <style>/<link> landing inside an open ShadowRoot must be compiled right now:
+        // the next style recalc paints that root, and the delayed document sync is too late.
+        {
+          const tn = m.target;
+          let sroot = null;
+          if (tn) {
+            if (tn.nodeType === 11 && tn.host) sroot = tn;
+            else if (tn.nodeType === 1 && (m.type === "childList" || tn.tagName === "STYLE" || tn.tagName === "LINK")) {
+              const rn = tn.getRootNode ? tn.getRootNode() : null;
+              if (rn && rn.nodeType === 11 && rn.host) sroot = rn;
+            }
+          }
+          if (sroot) {
+            let sheetChange = m.type === "attributes";
+            if (m.type === "childList") {
+              for (let j = 0; j < m.addedNodes.length && !sheetChange; j++) {
+                const a = m.addedNodes[j];
+                if (a.nodeType === 1 && (a.tagName === "STYLE" || a.tagName === "LINK")) sheetChange = true;
+              }
+              for (let j = 0; j < m.removedNodes.length && !sheetChange; j++) {
+                const r = m.removedNodes[j];
+                if (r.nodeType === 1 && (r.tagName === "STYLE" || r.tagName === "LINK")) sheetChange = true;
+              }
+            }
+            if (sheetChange) { if (!shadowDirty) shadowDirty = new Set(); shadowDirty.add(sroot); }
+          }
+        }
         if (m.type === "childList") {
           for (let j = 0; j < m.addedNodes.length; j++) {
             const n = m.addedNodes[j];
@@ -2497,6 +2760,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
                   if (engineActive) {
                     auditedEls = new WeakSet();
                     scheduleSheetSync();
+                    kickLightWatch();
                   }
                 }, { once: true });
               }
@@ -2519,7 +2783,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               needSync = true;
               if (t.tagName === "LINK") {
                 t.addEventListener("load", () => {
-                  if (engineActive) { auditedEls = new WeakSet(); scheduleSheetSync(); }
+                  if (engineActive) { auditedEls = new WeakSet(); scheduleSheetSync(); kickLightWatch(); }
                 }, { once: true });
               }
               setTimeout(() => { if (engineActive) scheduleSheetSync(); }, 110);
@@ -2558,6 +2822,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         }
       }
 
+      if (shadowDirty) {
+        const osDarkNow = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        for (const sr of shadowDirty) {
+          if (engineActive && sr.host && sr.host.isConnected) syncShadowRoot(sr, osDarkNow);
+        }
+      }
       if (!needSync && addedEl && hasCssInJsChanges()) needSync = true;
       if (needSync) scheduleSheetSync();
       if ((pendingInlineEls.size > 0 || pendingSubtrees.size > 0) && !mutFlushTimer) {
@@ -2566,6 +2836,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         // audit paints them is exactly the flash this extension must not have.
         mutFlushTimer = setTimeout(flushMut, document.readyState === "loading" ? 80 : 24);
       }
+      // A freshly inserted/restyled subtree can paint white this very frame. Sample it in the
+      // coming rAF (still before paint) instead of waiting for the next 80-320 ms timer.
+      if (curtainDropped && engineActive && list.length > 0) kickLightWatch();
     });
 
     mutObserver.observe(document.documentElement, {
@@ -3039,6 +3312,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         auditedEls = new WeakSet();
         scheduleSheetSync();
       }
+      kickLightWatch();
     }, { once: true });
   } else {
     runPostLoad();
