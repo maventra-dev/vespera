@@ -1,9 +1,16 @@
-// content.js — Vespera v4.4 Zero-Lag Modular AdoptedStyleSheets & Batched Viewport Engine
+// content.js - Vespera v4.4 Zero-Lag Modular AdoptedStyleSheets & Batched Viewport Engine
 (() => {
   "use strict";
 
+  // Guard against a second programmatic injection (install/update re-theme path). The isolated
+  // world is shared by every executeScript call from this extension, so this is per-frame.
+  // Versioned: a real extension update must be allowed to boot over an orphaned old instance.
+  const VSP_BOOT_VERSION = chrome.runtime.getManifest().version;
+  if (globalThis.__vspBooted === VSP_BOOT_VERSION) return;
+  globalThis.__vspBooted = VSP_BOOT_VERSION;
+
   const E = globalThis.__VesperaEngine;
-  if (!E) return;
+  if (!E) { delete globalThis.__vspBooted; return; }
 
   const IS_TOP = (() => {
     try { return window.self === window.top; } catch { return false; }
@@ -209,6 +216,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   // Strict Read->Write viewport audit state (NO 15,000-node IntersectionObserver!)
   let auditedEls = new WeakSet();
+  // Elements skipped because they were not painted yet (display:none, visibility:hidden,
+  // zero-area). A `class`/`open`/`hidden` flip later reveals them, so they must be re-audited
+  // instead of staying locked out (white accordions, dropdowns, tab panels).
+  let collapsedEls = new WeakSet();
+  const pendingRevealEls = new Set();
+  let revealTimer = 0;
   let auditQueue = [];
   let auditRaf = 0;
   let auditTimer = 0;
@@ -1568,6 +1581,60 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }, delay);
   }
 
+  // A collapsed element (display:none / visibility:hidden / zero-area) that flips its class or
+  // `open`/`hidden`/`aria-expanded` state gets one deferred re-audit. Without this the one-shot
+  // pass never saw the panel and it stayed paper-white on the dark page.
+  function queueReveal(el) {
+    if (!el || !collapsedEls.has(el)) return;
+    pendingRevealEls.add(el);
+    if (!revealTimer) revealTimer = requestAnimationFrame(flushReveal);
+  }
+
+  function flushReveal() {
+    revealTimer = 0;
+    if (!engineActive) { pendingRevealEls.clear(); return; }
+    const retry = [];
+    for (const el of pendingRevealEls) {
+      if (!el.isConnected) continue;
+      let r;
+      try { r = el.getBoundingClientRect(); } catch { continue; }
+      if (r.width > 0 && r.height > 0) {
+        collapsedEls.delete(el);
+        auditedEls.delete(el);
+        auditQueue.push(el);
+      } else {
+        retry.push(el);
+      }
+    }
+    pendingRevealEls.clear();
+    if (!auditRaf && auditQueue.length > 0) {
+      // Already inside a rAF callback: audit the revealed panel in this frame instead of
+      // paying one more frame of white before it repaints.
+      runAuditSlice();
+    }
+    // `display:none` flipped to `block` can still be laid out one frame later (Vue/React
+    // transition wrappers); one cheap retry covers it without polling forever.
+    if (retry.length > 0) {
+      revealTimer = setTimeout(() => {
+        revealTimer = 0;
+        if (!engineActive) return;
+        for (const el of retry) {
+          if (el.isConnected && collapsedEls.has(el)) {
+            let r;
+            try { r = el.getBoundingClientRect(); } catch { continue; }
+            if (r.width > 0 && r.height > 0) {
+              collapsedEls.delete(el);
+              auditedEls.delete(el);
+              auditQueue.push(el);
+            }
+          }
+        }
+        if (!auditRaf && auditQueue.length > 0) auditRaf = requestAnimationFrame(runAuditSlice);
+        if (pendingRevealEls.size > 0) revealTimer = requestAnimationFrame(flushReveal);
+      }, 140);
+    }
+  }
+
   // A late stylesheet can repaint a page after its first audit -> invalidate the "already clean"
   // marks (throttled) so the next pass re-checks backgrounds, borders and pseudo overlays too.
   function invalidateAudit(minGap = 350) {
@@ -1649,15 +1716,26 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       const seen = auditedEls.has(el);
       const textish = FORM_TAGS.has(tag) || tag === "I" || !el.firstElementChild || hasDirectText(el);
       if (seen && !textish) continue;
-      if (rect && rect.width <= 0 && rect.height <= 0) continue;
-
-      if (!seen) auditedEls.add(el);
-      checked++;
+      if (rect && rect.width <= 0 && rect.height <= 0) {
+        collapsedEls.add(el);
+        continue;
+      }
 
       let cs;
       try { cs = getComputedStyle(el); } catch { continue; }
-      if (!cs || cs.display === "none" || cs.visibility === "hidden") continue;
+      if (!cs || cs.display === "none" || cs.visibility === "hidden") {
+        collapsedEls.add(el);
+        continue;
+      }
 
+      // Only elements that were actually painted count as audited. Marking a hidden element
+      // used to lock it out forever: `open` on an accordion or `display:block` on a tab panel
+      // later revealed content that the one-shot background pass had never seen (white bands).
+      if (!seen) {
+        auditedEls.add(el);
+        collapsedEls.delete(el);
+      }
+      checked++;
       const w = rect ? rect.width : (window.innerWidth || 1280);
       const h = rect ? rect.height : vh;
 
@@ -2198,6 +2276,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
             if (INLINE_HINT_RE.test(st) || t.hasAttribute("data-v-inl")) {
               pendingInlineEls.add(t);
             }
+            // Inline `display:none` -> `display:flex/block` reveals a previously hidden panel.
+            queueReveal(t);
+          } else if (a === "class" || a === "hidden" || a === "open" || a === "aria-expanded" || a === "aria-hidden") {
+            // Accordions / dropdowns / tab panels flip a class or state attribute while the
+            // element is still styled. Only collapsed elements pay for the reveal re-audit.
+            if (collapsedEls.has(t)) queueReveal(t);
           }
         }
       }
@@ -2205,7 +2289,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (!needSync && addedEl && hasCssInJsChanges()) needSync = true;
       if (needSync) scheduleSheetSync();
       if ((pendingInlineEls.size > 0 || pendingSubtrees.size > 0) && !mutFlushTimer) {
-        mutFlushTimer = setTimeout(flushMut, 80);
+        // While the parser is streaming, coalesce mutations into one 80 ms batch. After load,
+        // newly inserted panels are user-visible immediately: a 4-5 frame white gap before the
+        // audit paints them is exactly the flash this extension must not have.
+        mutFlushTimer = setTimeout(flushMut, document.readyState === "loading" ? 80 : 24);
       }
     });
 
@@ -2213,7 +2300,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["style", "rel", "media", "disabled", "href", "src"]
+      attributeFilter: ["style", "rel", "media", "disabled", "href", "src", "class", "hidden", "open", "aria-expanded", "aria-hidden"]
     });
   }
 
@@ -2717,6 +2804,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       for (const n of local) {
         if (!n.isConnected || n instanceof SVGElement || NON_VISUAL.has(n.tagName)) continue;
         auditedEls.delete(n);
+        collapsedEls.delete(n);
         if (n.hasAttribute("data-v-fb")) n.removeAttribute("data-v-fb");
         if (n.hasAttribute("data-v-fbb")) n.removeAttribute("data-v-fbb");
         if (n.hasAttribute("data-v-fba")) n.removeAttribute("data-v-fba");

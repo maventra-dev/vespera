@@ -226,6 +226,34 @@ chrome.commands.onCommand.addListener((command) => {
   });
 });
 
+// Tabs that were already open when the extension was installed/updated (or reloaded during
+// development) never got the content script. They stayed paper-white until a manual refresh,
+// which is exactly the "sometimes a page opens like this" report. Ping the frame; only inject
+// when nothing answers, and content.js has its own per-frame boot guard against double runs.
+function reinjectOpenTabs() {
+  chrome.tabs.query({ url: ["http://*/*", "https://*/*"] }, (tabs) => {
+    if (chrome.runtime.lastError || !tabs) return;
+    for (const tab of tabs) {
+      if (!tab.id || tab.discarded || tab.status === "unloaded") continue;
+      const tabId = tab.id;
+      try {
+        chrome.tabs.sendMessage(tabId, { type: "GET_STATE" }, { frameId: 0 }, (resp) => {
+          void chrome.runtime.lastError;
+          if (resp) return;
+          chrome.scripting.executeScript({
+            target: { tabId, allFrames: true },
+            files: ["engine.js", "content.js"]
+          }, () => void chrome.runtime.lastError);
+        });
+      } catch { /* tab vanished */ }
+    }
+  });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  setTimeout(reinjectOpenTabs, 900);
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return;
 
