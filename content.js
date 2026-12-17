@@ -208,6 +208,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   // Guard rules (inline [style] + batched Read->Write viewport safety net)
   const guardMap = new Map();            // sig -> { id, bg, role, bgImg, fg, bd, pseudo }
+  const guardById = new Map();           // id -> entry (lets a re-audit ignore its own guarded border colour)
   let guardSeq = 0;
   let guardDirty = false;
   let lastGuardKey = "";
@@ -235,6 +236,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // attribute) on every slice.
   let bgGuardedEls = new WeakSet();
   const pendingRevealEls = new Set();
+  const pendingVisibleEls = new Map(); // offscreen subtree root -> [doc top, doc bottom] when skipped
+  let lastPendingLightCrawlAt = 0;     // throttles the layout-shift fallback crawl from lightWatchSample
+  let lastMutAt = 0;                   // gates the per-pass text recheck after the page has gone quiet
   let revealTimer = 0;
   let auditQueue = [];
   let auditRaf = 0;
@@ -1221,6 +1225,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (guardMap.size >= 1600) return "";
       entry = { id: `v${++guardSeq}`, bg, role: role || "bg", bgImg, fg, bd, bdMask: bm, pseudo, shadow, fill, bgRaw };
       guardMap.set(sig, entry);
+      guardById.set(entry.id, entry);
       guardDirty = true;
     }
     return entry.id;
@@ -1539,8 +1544,17 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // ---------- Strict Two-Phase Read -> Write Viewport Audit (3.8 ms Frame Budget, 0 Thrashing!) ----------
 
   function hasDirectText(el) {
-    for (let n = el.firstChild; n; n = n.nextSibling) {
-      if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length > 0) return true;
+    // O(1) in practice: real text carriers keep their text at the edges of the child list.
+    // Walking every sibling made this the #1 self-time on 24k-element pages (271 ms / 6 s).
+    // Head 8 + tail 4 keeps mixed `<b>..</b> tail text` paragraphs safe without full walks.
+    let n = el.firstChild;
+    for (let i = 0; n && i < 8; i++, n = n.nextSibling) {
+      if (n.nodeType === 3 && n.nodeValue && /\S/.test(n.nodeValue)) return true;
+    }
+    if (!n) return false;
+    n = el.lastChild;
+    for (let i = 0; n && i < 4; i++, n = n.previousSibling) {
+      if (n.nodeType === 3 && n.nodeValue && /\S/.test(n.nodeValue)) return true;
     }
     return false;
   }
@@ -1673,6 +1687,34 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     mediaQueuedEls.add(img);
     mediaQueue.push(img);
     if (!mediaIdleId) mediaIdleId = rIC(pumpMediaQueue);
+  }
+
+  // Crawl only the offscreen subtrees that scrolled into (or near) the viewport. Each one is
+  // crawled once, so the set shrinks to empty after the page has been read through.
+  // `forceAll` re-reads every root's rect (layout-shift fallback / resize); plain scrolling
+  // filters on the cached document span first so thousands of skipped roots cost no layout
+  // reads. A skipped root can be a tall wrapper, so the test is span overlap, not its top.
+  function auditPendingVisible(forceAll) {
+    if (!engineActive || pendingVisibleEls.size === 0) return;
+    const vh = window.innerHeight || 900;
+    const sy = window.scrollY || 0;
+    const nearLo = sy - 540, nearHi = sy + vh + 540;
+    const vpLo = sy - 220, vpHi = sy + vh + 220;
+    let n = 0;
+    for (const [el, span] of pendingVisibleEls) {
+      if (!el.isConnected) { pendingVisibleEls.delete(el); continue; }
+      if (!forceAll && (span[1] < nearLo || span[0] > nearHi)) continue;
+      let r;
+      try { r = el.getBoundingClientRect(); } catch { pendingVisibleEls.delete(el); continue; }
+      const top = r.top + sy, bottom = r.bottom + sy;
+      if (bottom >= vpLo && top <= vpHi) {
+        pendingVisibleEls.delete(el);
+        auditedEls.delete(el);
+        auditQueue.push(el);
+      }
+      if (++n >= 6000) break;
+    }
+    if (auditQueue.length && !auditRaf) auditRaf = requestAnimationFrame(runAuditSlice);
   }
 
   function enqueueVisibleRoots(root, forceReaudit) {
@@ -1845,9 +1887,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
     if (!document.body) return [];
     const rootEl = document.documentElement;
-    const stepX = Math.max(40, Math.ceil(vw / 8)), stepY = Math.max(32, Math.ceil(vh / 24));
+    // 6x12 = 72 probes is plenty for a "white band" verdict; 8x24 doubled the GCS cost per pass.
+    const stepX = Math.max(48, Math.ceil(vw / 6)), stepY = Math.max(40, Math.ceil(vh / 12));
     const out = [];
     const seen = new Set();
+    // Ancestor walks overlap heavily between neighbouring probes; cache computed styles per pass.
+    const csCache = new Map();
     for (let y = stepY >> 1; y < vh; y += stepY) {
       for (let x = stepX >> 1; x < vw; x += stepX) {
         let el = deepElementFromPoint(x, y);
@@ -1856,8 +1901,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         for (let d = 0; d < 16 && el && el.nodeType === 1; d++, el = parentAcrossShadow(el)) {
           const tag = el.tagName;
           if (MEDIA_TAGS.has(tag) || el instanceof SVGElement) break; // media: never a plate
-          let cs;
-          try { cs = getComputedStyle(el); } catch { break; }
+          let cs = csCache.get(el);
+          if (!cs) {
+            try { cs = getComputedStyle(el); } catch { break; }
+            if (csCache.size < 512) csCache.set(el, cs);
+          }
           if (el === rootEl) {
             // The root paints the canvas; guard `body` (a real descendant) for it.
             const hc = E.parseColor(cs.backgroundColor);
@@ -2111,6 +2159,15 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
     const big = lightHitsTotalArea(hits) >= vpArea * 0.04;
     const n = guardLightPatches(hits, "safe");
+    // A skipped offscreen subtree can slide into view from a layout shift (no scroll event).
+    // A white hit inside the viewport is the signal to crawl those skipped roots now.
+    if (pendingVisibleEls.size > 0) {
+      const now = performance.now();
+      if (now - lastPendingLightCrawlAt > 400) {
+        lastPendingLightCrawlAt = now;
+        auditPendingVisible(true);
+      }
+    }
     if (n > 0) {
       // A guarded plate can unbalance a container above it: let the audit re-check the tree.
       invalidateAudit(300);
@@ -2135,7 +2192,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (document.visibilityState !== "hidden") lightWatchSample();
     const n = ++lightWatchTicks;
     const hidden = document.visibilityState === "hidden";
-    const d = hidden ? 800 : n < 30 ? 80 : n < 80 ? 160 : n < 150 ? 320 : 800;
+    const d = hidden ? 1200 : n < 20 ? 120 : n < 60 ? 300 : 1000;
     lightWatchTimer = setTimeout(lightWatchTick, d);
   }
   // DOM mutation / layout shift hook: sample in the coming frame, before it is painted.
@@ -2203,8 +2260,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     const svgWrites = [];
 
     // ===== PHASE 1: READ ONLY (ZERO DOM / CSS WRITES!) =====
+    // One element minimum, then the 7.5 ms frame budget decides. The old `checked < 12`
+    // floor forced at least 12 nodes per frame: a 24k-node page needed 2000 frames (33 s)
+    // to finish its first pass, so the page stayed white for half a minute.
     let checked = 0;
-    while (auditQueue.length > 0 && (checked < 12 || (performance.now() - t0) < 7.5)) {
+    while (auditQueue.length > 0 && (checked === 0 || (performance.now() - t0) < 7.5)) {
       const el = auditQueue.pop();
       if (!el || !el.isConnected || el.nodeType !== 1) continue;
 
@@ -2252,6 +2312,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
       // Subtree pruning: skip ENTIRE 250-node offscreen product card in 1 check!
       if (rect && rect.height > 24 && (rect.bottom < -220 || rect.top > vh + 220)) {
+        // Remember the skipped root so a scroll can crawl it; without this the only
+        // way back was re-queueing the WHOLE body on every scroll (24k nodes -> 679 ms/6 s).
+        if (!auditedEls.has(el)) { auditedEls.add(el); const sy = window.scrollY || 0; pendingVisibleEls.set(el, [rect.top + sy, rect.bottom + sy]); }
         continue;
       }
 
@@ -2382,7 +2445,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       // already "seen", so only the ink was re-checked, which kept the label light -> the
       // exact light-on-white strip from the sahibinden filter panel. Borders, shadows and
       // pseudo plates stay layout-pass-only work (they never change on a re-check).
-      const bgRecheck = !seen || recheckBg || (textish && !bgGuardedEls.has(el));
+      const recentMut = performance.now() - lastMutAt < 1500;
+      const bgRecheck = !seen || recheckBg || (textish && !bgGuardedEls.has(el) && recentMut);
       if (bgRecheck && !hasMask) {
       if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent") {
         const bc = E.parseColor(bgStr);
@@ -2407,10 +2471,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           [cs.borderRightWidth, cs.borderRightStyle, cs.borderRightColor]
         ];
         let visibleMask = 0;
+        // The guard rule is !important and overrides the page, so on a re-audit the computed
+        // border colour is OUR output. Re-reading a rescued caret (`#989ca0`) as a "bright
+        // border" downgraded it to a dark border (invisible again). Ignore sides we guarded.
+        const ownG = guardById.get(el.getAttribute("data-v-fb") || "");
+        const ownBdMask = ownG && ownG.bd ? (ownG.bdMask || 0) : 0;
         for (let si = 0; si < 4; si++) {
           const [bw, bs, bcStr] = sidePairs[si];
           if (bs === "none" || bs === "hidden" || parseFloat(bw) < 0.5) continue;
           const bit = 1 << si;
+          if (ownBdMask & bit) continue;
           visibleMask |= bit;
           const bdc = E.parseColor(bcStr);
           if (!bdc || bdc.a < 0.22) continue;
@@ -2429,6 +2499,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         if (!fbBd && !fbBg && w <= 28 && h <= 28) {
           let darkSide = -1, darkCount = 0, clearCount = 0;
           for (let si = 0; si < 4; si++) {
+            if (ownBdMask & (1 << si)) continue; // our own rescued caret: not a fresh dark triangle
             const [bw, bs, bcStr] = sidePairs[si];
             const px = parseFloat(bw) || 0;
             const bdc = E.parseColor(bcStr);
@@ -2531,7 +2602,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
       // 3. Direct text & icon-carrier contrast invariant (handles dark-on-dark, white-on-white, AND light-on-bright-orange/yellow brand bars!)
       const isIconCarrier = tag === "I" || (el.childElementCount === 0 && w <= 42 && h <= 42);
-      if (hasDirectText(el) || FORM_TAGS.has(tag) || isIconCarrier) {
+      // After the page has gone quiet (no mutation for 1.5 s) already-audited elements skip
+      // the text pass: re-running it on every scroll pass was pure idle CPU.
+      if ((!seen || recheckBg || recentMut) && (hasDirectText(el) || FORM_TAGS.has(tag) || isIconCarrier)) {
         const rawFgCol = (cs.webkitTextFillColor && cs.webkitTextFillColor !== cs.color) ? cs.webkitTextFillColor : cs.color;
         // The page actually paints with `-webkit-text-fill-color` (chat widgets, design systems).
         // If its stylesheet is unreachable (opaque/unfetched), the guard's `color` cannot win:
@@ -2934,6 +3007,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
     mutObserver = new MutationObserver((list) => {
       if (!engineActive) return;
+      lastMutAt = performance.now();
       let needSync = false;
       let addedEl = false;
       let shadowDirty = null;
@@ -3309,6 +3383,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     bgIconQueue.length = 0;
     pendingInlineEls.clear();
     pendingSubtrees.clear();
+    pendingVisibleEls.clear();
     if (mutObserver) { mutObserver.disconnect(); mutObserver = null; }
     auditedEls = new WeakSet();
     removeAdoptedList(document);
@@ -3580,7 +3655,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (scrollTimer) clearTimeout(scrollTimer);
     scrollTimer = setTimeout(() => {
       scrollTimer = 0;
-      if (engineActive && document.body) enqueueVisibleRoots(document.body, false);
+      if (!engineActive || !document.body) return;
+      // Re-queueing the whole body on every scroll made 24k-node pages burn 679 ms / 6 s in
+      // hasDirectText + runAuditSlice. Crawl only the offscreen subtrees that became visible.
+      if (pendingVisibleEls.size > 0) auditPendingVisible();
+      if (surfaceEls.size > 0) startSurfaceWatch();
+      kickLightWatch();
     }, 150);
   }, { passive: true, capture: true });
 
@@ -3589,7 +3669,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (resizeTimer) clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       resizeTimer = 0;
-      if (engineActive && document.body) enqueueVisibleRoots(document.body, false);
+      if (!engineActive || !document.body) return;
+      if (pendingVisibleEls.size > 0) auditPendingVisible(true);
+      if (surfaceEls.size > 0) startSurfaceWatch();
     }, 220);
   }, { passive: true });
 
