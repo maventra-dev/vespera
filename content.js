@@ -181,7 +181,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let noTransSheet = null;
   let fallbackStyleEls = null;
 
-  const localSheetState = new WeakMap(); // CSSStyleSheet -> { parsed, srcSig, ruleLen, outSheet, outSig, svgUrls }
+  let localSheetState = new WeakMap(); // CSSStyleSheet -> { parsed, srcSig, ruleLen, outSheet, outSig, svgUrls }
   // Same stylesheet URL, different CSSStyleSheet object: client-side routing and CSS-in-JS
   // frameworks re-insert <link> tags for bundles that are already loaded, and every new tag is
   // a new object the CSSStyleSheet WeakMap has never seen. Re-walking the CSSOM for it is pure
@@ -223,6 +223,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // Element-level SVG background-icon recolor (mask-image sprites, inline background-image icons)
   const iconGuardMap = new Map();        // abs url -> { id, url, uri, uriKey, inflight }
   let iconGuardSeq = 0;
+  // Raster background textures sampled once per URL: "pending" | null | { cov, lum }
+  const bgTexStats = new Map();
   let lastInvalidate = 0;
 
   // Strict Read->Write viewport audit state (NO 15,000-node IntersectionObserver!)
@@ -2393,6 +2395,34 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           maybeBgIcon(el, cs, w, h);
           const wordmark = h >= 8 && h <= 96 && w >= 24 && w <= 360 && w * h <= 360 * 96 &&
             (hasMask || w >= h * 1.6 || Boolean(el.closest && el.closest("header,nav,[class*=\"logo\" i],[id*=\"logo\" i]")));
+          // Semi-transparent white decorative textures (bg-saydam-beyaz.png) read as a milky
+          // gray band on a dark surface: drop the image once the sampled bitmap proves it is
+          // a white veil. Opaque photos/patterns keep their texture (lum/cov test fails).
+          if (!iconSized && !wordmark && rect && rect.width * rect.height > 60000 &&
+            /repeat/.test(cs.backgroundRepeat || "")) {
+            const texRaw = cssUrlOf(bgiU);
+            if (texRaw && /\.(?:png|webp|gif)(?:$|[?#])/i.test(texRaw)) {
+              const texUrl = E.resolveUrl(texRaw, location.href);
+              const texSt = bgTexStats.get(texUrl);
+              if (texSt && texSt !== "pending" && texSt.cov > 0 && texSt.cov <= 0.92 && texSt.lum >= 0.72) {
+                const tid = internGuard("", "bg", "", "", "", false, "", "", 15, "none");
+                if (tid) writes.push(el, "data-v-fb", tid);
+              } else if (!texSt && /^https?:\/\//i.test(texUrl) && bgTexStats.size < 60) {
+                bgTexStats.set(texUrl, "pending");
+                try {
+                  chrome.runtime.sendMessage({ type: "IMAGE_STATS", url: texUrl }, (res) => {
+                    if (chrome.runtime.lastError || !res || !res.ok) { bgTexStats.set(texUrl, null); return; }
+                    bgTexStats.set(texUrl, { cov: res.cov, lum: res.lum });
+                    if (engineActive && res.cov > 0 && res.cov <= 0.92 && res.lum >= 0.72) {
+                      auditedEls = new WeakSet();
+                      invalidateAudit(0);
+                      scheduleViewportAudit(60, document.body, false);
+                    }
+                  });
+                } catch { bgTexStats.set(texUrl, null); }
+              }
+            }
+          }
           if (/data:image\/svg\+xml/i.test(bgiU)) {
             if (iconSized || wordmark || bigPlate) {
               const nextSvg = E.rewriteInlineSvgDataUri(bgiU, tokens, bigPlate, !bigPlate);
@@ -3386,6 +3416,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     pendingVisibleEls.clear();
     if (mutObserver) { mutObserver.disconnect(); mutObserver = null; }
     auditedEls = new WeakSet();
+    // The adopted sheets are about to be detached, so every "nothing changed since the last
+    // pass" cache is now a lie. Without this reset the next enable() short-circuits in
+    // syncStylesheets (same palette + same sheet text) and the page stays light while the
+    // root still advertises data-vsp="oled" - the "kapat ac calismiyor" bug.
+    lastSyncKey = null;
+    lastSheetCount = -1;
+    lastInlineScanKey = "";
+    localSheetState = new WeakMap();
+    guardDirty = true;
+    lastGuardKey = "";
     removeAdoptedList(document);
     clearDomMarks(document);
     for (let i = 0; i < shadowRefs.length; i++) {

@@ -666,8 +666,10 @@
       if (!inGradient && !c.alphaExpr && c.a <= 0.16 && L >= 0.85 && C < 0.03) {
         return `rgba(255,255,255,${Number(clamp(c.a * 0.65, 0.03, 0.11).toFixed(3))})`;
       }
-      // Preserve genuinely dark surfaces & rich brand buttons (#5d3ebc purple, #1d4ed8 blue, #ff6000 orange, #1e293b dark)
-      if (L < 0.50 || (L < 0.72 && C >= 0.115)) {
+      // Preserve genuinely dark surfaces & rich brand buttons (#5d3ebc purple, #1d4ed8 blue, #1e293b dark).
+      // L 0.64 is the cut: below it the colour is a button/chip and reads fine as-is, above it a
+      // saturated fill is a page-wide slab (orange hero band, yellow ribbon) that must go dark.
+      if (L < 0.50 || (L < 0.64 && C >= 0.115)) {
         // Calm overly glaring neon brand badges (e.g. bright #00e676 / #facc15) while keeping Trendyol #ff6000 vibrant
         if (L >= 0.68 && C >= 0.165) {
           const [r, g, b] = oklchToRgb(Math.min(L - 0.035, 0.65), Math.min(C, 0.175), hRad);
@@ -676,9 +678,11 @@
         return preserveCascade ? formatRgb(c.r, c.g, c.b, c.a, c.alphaExpr) : null;
       }
 
-      // Bright saturated banners (e.g. #facc15 yellow ribbon, #86efac lime pill) -> calm dark-tinted or muted accent
-      if (C >= 0.105 && L >= 0.72) {
-        const [r, g, b] = oklchToRgb(clamp(tokens.elevL + 0.065, 0.25, 0.36), clamp(C * 0.42, 0.045, 0.08), hRad);
+      // Bright saturated fills (orange gradient band #f07d00, #facc15 yellow ribbon, #86efac lime pill)
+      // -> near-neutral dark tint. Low chroma on purpose: these slabs sit behind translucent
+      // surfaces, and a saturated dark orange turns the whole page brown once it is halved.
+      if (C >= 0.105 && L >= 0.64) {
+        const [r, g, b] = oklchToRgb(clamp(tokens.elevL + 0.040, 0.22, 0.30), clamp(C * 0.075, 0.006, 0.018), hRad);
         return formatRgb(r, g, b, c.a, c.alphaExpr);
       }
 

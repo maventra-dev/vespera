@@ -273,6 +273,43 @@ function reinjectOpenTabs() {
   });
 }
 
+// Decorative background textures: a semi-transparent white pattern (bg-saydam-beyaz.png)
+// painted over a dark surface reads as a milky gray band. Sample the bitmap 16x16 and
+// report coverage + mean luminance so content.js can drop the pure white veils.
+async function handleImageStats(msg) {
+  const cacheKey = "istat:" + msg.url;
+  const hit = lruGet(cacheKey);
+  if (hit !== undefined) return hit;
+  try {
+    const res = await fetch(msg.url, { credentials: "omit", cache: "force-cache" });
+    if (!res.ok) return { ok: false };
+    const blob = await res.blob();
+    if (blob.size > 1_500_000) return { ok: false, tooLarge: true };
+    const bmp = await createImageBitmap(blob);
+    const bw = bmp.width || 0, bh = bmp.height || 0;
+    const S = 16;
+    const cv = new OffscreenCanvas(S, S);
+    const c2d = cv.getContext("2d", { willReadFrequently: true });
+    c2d.drawImage(bmp, 0, 0, S, S);
+    if (bmp.close) bmp.close();
+    const d = c2d.getImageData(0, 0, S, S).data;
+    let sr = 0, sg = 0, sb = 0, sa = 0;
+    const n = d.length / 4;
+    for (let i = 0; i < d.length; i += 4) {
+      const al = d[i + 3] / 255;
+      sr += d[i] * al; sg += d[i + 1] * al; sb += d[i + 2] * al; sa += al;
+    }
+    const cov = sa / n;
+    const out = cov < 0.01
+      ? { ok: true, cov: 0, lum: 1, w: bw, h: bh }
+      : { ok: true, cov: +cov.toFixed(3), lum: +(((0.2126 * sr + 0.7152 * sg + 0.0722 * sb) / sa) / 255).toFixed(3), w: bw, h: bh };
+    lruSet(cacheKey, out, 96);
+    return out;
+  } catch {
+    return { ok: false };
+  }
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   setTimeout(reinjectOpenTabs, 900);
 });
@@ -300,6 +337,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === "REWRITE_IMG") {
     handleRewriteImg(msg).then(sendResponse).catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+  if (msg.type === "IMAGE_STATS") {
+    handleImageStats(msg).then(sendResponse).catch(() => sendResponse({ ok: false }));
     return true;
   }
 });
