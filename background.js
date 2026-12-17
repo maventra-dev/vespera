@@ -122,8 +122,9 @@ async function handleRewriteSvg(msg) {
 // Completely off-thread raster wordmark/icon rescue via createImageBitmap + OffscreenCanvas (0 ms tab lag!)
 async function handleRewriteImg(msg) {
   const { url, settings } = msg;
+  const bgIcon = msg.mode === "bgIcon"; // CSS background / <img>-background icon (1:1, never resampled)
   const tokens = E.computeTokens(settings);
-  const cacheKey = `img|${url}|${tokens.fgHex}`;
+  const cacheKey = `${bgIcon ? "bgi" : "img"}|${url}|${tokens.fgHex}`;
   const cached = lruGet(cacheKey);
   if (cached !== undefined) return { ok: true, dataUri: cached };
 
@@ -164,6 +165,28 @@ async function handleRewriteImg(msg) {
     }
 
     try {
+      if (bgIcon) {
+        // Background icons keep their exact pixel box (background-position/size must not shift).
+        // Sprites, tiles and anything photo-sized are rejected outright.
+        if (bmp.width < 8 || bmp.height < 8 || bmp.width > 128 || bmp.height > 128) {
+          lruSet(cacheKey, null, 64);
+          return { ok: true, dataUri: null };
+        }
+        const canvas = new OffscreenCanvas(bmp.width, bmp.height);
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(bmp, 0, 0);
+        const imgData = ctx.getImageData(0, 0, bmp.width, bmp.height);
+        if (!E.rewriteDarkIconRgbaPixels(imgData.data, bmp.width, bmp.height, tokens)) {
+          lruSet(cacheKey, null, 64);
+          return { ok: true, dataUri: null };
+        }
+        ctx.putImageData(imgData, 0, 0);
+        const outBlob = await canvas.convertToBlob({ type: "image/png" });
+        const outBuf = await outBlob.arrayBuffer();
+        const dataUri = `data:image/png;base64,${bufferToBase64(outBuf)}`;
+        lruSet(cacheKey, dataUri, dataUri.length * 2);
+        return { ok: true, dataUri };
+      }
       const w = E.clamp(bmp.width, 10, 320);
       const h = E.clamp(bmp.height, 10, 96);
       // Skip large photos decoded from small img boxes

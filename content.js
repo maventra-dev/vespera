@@ -78,6 +78,16 @@ html[data-vsp="smart"],html[data-vsp="oled"]{
   background-color:var(--vsp-well,#202329);
   color:var(--vsp-fg,#cbd0d8);
   border-color:var(--vsp-bd,#3c414b);
+  color-scheme:dark;
+}
+/* Native <select> arrow + dropdown list: the UA caret is painted black unless the control
+   itself declares a dark color-scheme, and an unthemed option list renders black-on-white. */
+:where(html[data-vsp="smart"],html[data-vsp="oled"]) select{
+  color-scheme:dark!important;
+}
+:where(html[data-vsp="smart"],html[data-vsp="oled"]) select option{
+  background-color:var(--vsp-elev,#202329);
+  color:var(--vsp-fg,#cbd0d8);
 }
 :where(html[data-vsp="smart"],html[data-vsp="oled"]) :where(input[type="checkbox"],input[type="radio"]){
   color-scheme:dark;
@@ -250,6 +260,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   const imgResultCache = new Map();      // `${url}|${fgHex}` -> dataUri | null
   let mediaActive = 0;
   let mediaIdleId = 0;
+  // Dark monochrome background icons (CSS background-image or <img> whose visible pixels come
+  // from `background:url(...)` on a 1x1 cleardot src - Gmail `img.ajz` "show details" caret).
+  const bgIconQueue = [];
+  const bgIconQueued = new WeakMap();    // el -> Set(`${pseudo}|${url}`)
+  const bgIconCache = new Map();         // `${pseudo}|${url}|${fgHex}` -> dataUri | null
+  let bgIconActive = 0;
+  let bgIconIdleId = 0;
   let localCanvas = null;
   let localCtx = null;
 
@@ -1285,7 +1302,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         if (nf) d.push(`color:${nf}!important`);
       }
       if (e.bd) {
-        const nd = E.transformColor(e.bd, "border", tokens, false);
+        // `!` prefix = verbatim colour. Used by the dark-caret rescue: a CSS triangle's only
+        // visible side must become fgMuted, because transformColor("border") yields 1.26:1.
+        const nd = e.bd.charCodeAt(0) === 33 ? e.bd.slice(1) : E.transformColor(e.bd, "border", tokens, false);
         if (nd) {
           if (!e.bdMask || e.bdMask === 15) {
             d.push(`border-color:${nd}!important`);
@@ -1482,6 +1501,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (attr === "__inlBg") {
         if (!el.hasAttribute("data-v-obg")) el.setAttribute("data-v-obg", el.style.getPropertyValue("background-color"));
         el.style.setProperty("background-color", val, "important");
+      } else if (attr === "__inlBgi") {
+        if (!el.hasAttribute("data-v-obgi")) el.setAttribute("data-v-obgi", el.style.getPropertyValue("background-image"));
+        el.style.setProperty("background-image", val, "important");
       } else if (attr === "__inlFg") {
         if (!el.hasAttribute("data-v-ofg")) el.setAttribute("data-v-ofg", el.style.getPropertyValue("color"));
         if (!el.hasAttribute("data-v-ofgf")) el.setAttribute("data-v-ofgf", el.style.getPropertyValue("-webkit-text-fill-color"));
@@ -2196,6 +2218,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
             auditedEls.add(el);
       checked++;
             enqueueMediaImg(el);
+            // An <img> can paint its visible glyph through background-image instead of src
+            // (Gmail `img.ajz`: cleardot.gif src + black PNG caret background).
+            if (r.width >= 8 && r.height >= 8 && r.width <= 96 && r.height <= 96) {
+              try { maybeBgIcon(el, getComputedStyle(el), r.width, r.height); } catch { /* ignore */ }
+            }
           }
         }
         continue;
@@ -2298,6 +2325,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         if (bgiU && bgiU !== "none" && !/gradient\(/i.test(bgiU)) {
           const bigPlate = isRootContainer || (rect && rect.width * rect.height > (window.innerWidth || 1280) * (window.innerHeight || 800) * 0.5);
           const iconSized = w <= 96 && h <= 96;
+          // Raster (PNG/WebP/GIF) dark cutout icons painted as a background-image: only the
+          // SVG branches below existed before, so black PNG carets/stars stayed invisible.
+          maybeBgIcon(el, cs, w, h);
           const wordmark = h >= 8 && h <= 96 && w >= 24 && w <= 360 && w * h <= 360 * 96 &&
             (hasMask || w >= h * 1.6 || Boolean(el.closest && el.closest("header,nav,[class*=\"logo\" i],[id*=\"logo\" i]")));
           if (/data:image\/svg\+xml/i.test(bgiU)) {
@@ -2391,6 +2421,26 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           }
         }
         if (fbBdMask && fbBdMask === visibleMask) fbBdMask = 15;
+        // Dark CSS-triangle caret (`border:4px solid transparent;border-top-color:#000`) used by
+        // native <select>/menu arrows. The rescue above only handles LIGHT borders, so a pure
+        // black triangle stayed black on our #19191a surface (1.20:1 -> invisible). Accept only
+        // real triangles: exactly one opaque dark side (>=2px) and the other three fully
+        // transparent, on a transparent icon-sized box. Cards, photos and 1px rules never match.
+        if (!fbBd && !fbBg && w <= 28 && h <= 28) {
+          let darkSide = -1, darkCount = 0, clearCount = 0;
+          for (let si = 0; si < 4; si++) {
+            const [bw, bs, bcStr] = sidePairs[si];
+            const px = parseFloat(bw) || 0;
+            const bdc = E.parseColor(bcStr);
+            if (bs === "none" || bs === "hidden" || px < 0.5 || !bdc || bdc.a < 0.12) { clearCount++; continue; }
+            const [bdL2] = E.rgbToOklab(bdc.r, bdc.g, bdc.b);
+            if (bdL2 < 0.42 && px >= 2) { darkCount++; darkSide = si; }
+          }
+          if (darkCount === 1 && clearCount === 3) {
+            fbBd = "!" + tokens.fgMutedHex;
+            fbBdMask = 1 << darkSide;
+          }
+        }
         // Catch Tailwind `ring-1` (`box-shadow: 0px 0px 0px 1px rgb(...)`) & white `inset` fills
         const sh = cs.boxShadow;
         if (sh && sh !== "none" && (sh.includes("0px 0px 0px ") || sh.includes("inset"))) {
@@ -2410,7 +2460,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         for (const [pseudo, attr] of [["::before", "data-v-fbb"], ["::after", "data-v-fba"]]) {
           const ps = getComputedStyle(el, pseudo);
           if (!ps || !ps.content || ps.content === "none" || ps.content === "normal") continue;
-          let pBg = "", pFg = "", pBd = "", pImg = "";
+          let pBg = "", pFg = "", pBd = "", pImg = "", pBdMask = 15;
           const pc = E.parseColor(ps.backgroundColor);
           if (pc && pc.a >= 0.2 && E.rgbToOklab(pc.r, pc.g, pc.b)[0] >= 0.64) {
             const pw = parseFloat(ps.width) || w;
@@ -2431,15 +2481,48 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               pFg = ps.color;
             }
           }
+          // Dark CSS-triangle caret painted by ::before/::after (same 1.20:1 blind spot as the
+          // real-element case). Only a genuine triangle: one opaque dark side, three transparent.
+          if (!pBg && !pFg) {
+            const psides = [
+              [ps.borderTopWidth, ps.borderTopStyle, ps.borderTopColor],
+              [ps.borderBottomWidth, ps.borderBottomStyle, ps.borderBottomColor],
+              [ps.borderLeftWidth, ps.borderLeftStyle, ps.borderLeftColor],
+              [ps.borderRightWidth, ps.borderRightStyle, ps.borderRightColor]
+            ];
+            let pDark = -1, pDarkN = 0, pClearN = 0;
+            for (let si = 0; si < 4; si++) {
+              const [bw, bs, bcStr] = psides[si];
+              const px = parseFloat(bw) || 0;
+              const bdc = E.parseColor(bcStr);
+              if (bs === "none" || bs === "hidden" || px < 0.5 || !bdc || bdc.a < 0.12) { pClearN++; continue; }
+              const [pl] = E.rgbToOklab(bdc.r, bdc.g, bdc.b);
+              if (pl < 0.42 && px >= 2) { pDarkN++; pDark = si; }
+            }
+            if (pDarkN === 1 && pClearN === 3) {
+              pBd = "!" + tokens.fgMutedHex;
+              pBdMask = 1 << pDark;
+            }
+          }
           // Dark inline-SVG data-URI icon painted by the pseudo element (very common in CSS-in-JS headers)
           const pbi = ps.backgroundImage;
           if (pbi && pbi !== "none" && /data:image\/svg\+xml/i.test(pbi)) {
             const pw2 = parseFloat(ps.width), ph2 = parseFloat(ps.height);
             const nextPbi = E.rewriteInlineSvgDataUri(pbi, tokens, !(pw2 <= 64 && ph2 <= 64), pw2 <= 64 && ph2 <= 64);
             if (nextPbi) pImg = nextPbi;
+          } else if (pbi && pbi !== "none" && /url\(/i.test(pbi) && !/gradient\(/i.test(pbi)) {
+            // Pseudo-element raster icon (Gmail star/spinner `::before` sprites): same dark cutout rescue.
+            const pw2 = parseFloat(ps.width), ph2 = parseFloat(ps.height);
+            if (pw2 >= 8 && pw2 <= 64 && ph2 >= 8 && ph2 <= 64) {
+              const pu = cssUrlOf(pbi);
+              const abs0 = pu ? E.resolveUrl(pu, location.href) : "";
+              if (pu && /^https?:\/\//i.test(abs0) && !/\.(?:svg|jpe?g|avif)(?:$|[?#])/i.test(pu)) {
+                enqueueBgIcon(el, pseudo, pu);
+              }
+            }
           }
           if (pBg || pFg || pBd || pImg) {
-            const pid = internGuard(pBg, "bg", "", pFg, pBd, true, "", "", 15, pImg);
+            const pid = internGuard(pBg, "bg", "", pFg, pBd, true, "", "", pBdMask, pImg);
             if (pid) writes.push(el, attr, pid);
           }
         }
@@ -2691,6 +2774,91 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         if (mediaQueue.length && !mediaIdleId) mediaIdleId = rIC(pumpMediaQueue);
       });
     } catch { mediaActive--; }
+  }
+
+  // ---------- Dark Background-Icon Rescue (raster/SVG icon painted via background-image) ----------
+  // The IMG pipeline only ever looked at `src`, so an icon that paints its glyph through
+  // `background:url(...)` (Gmail's `img.ajz` caret = cleardot.gif src + black PNG background,
+  // star/spinner `::before` sprites) was never fetched, analysed or recoloured.
+  function maybeBgIcon(el, cs, w, h) {
+    if (!engineActive || !el || !cs) return;
+    if (w < 8 || h < 8 || w > 96 || h > 96) return;
+    const bgi = cs.backgroundImage;
+    if (!bgi || bgi === "none" || /gradient\(/i.test(bgi)) return;
+    const u = cssUrlOf(bgi);
+    if (!u) return;
+    // data: SVG backgrounds are rewritten synchronously by the audit/SVG guard path.
+    if (/^data:image\/svg\+xml/i.test(u)) return;
+    // Non-IMG SVG URLs already have the dedicated stylesheet icon guard.
+    if (el.tagName !== "IMG" && /\.svg(?:$|[?#])/i.test(u)) return;
+    // JPEG/AVIF carry no alpha -> can never be a monochrome cutout icon.
+    if (/\.(?:jpe?g|avif)(?:$|[?#])/i.test(u)) return;
+    if (el.getAttribute("data-v-obgi-key") === tokens.fgHex) return;
+    enqueueBgIcon(el, "", u);
+  }
+
+  function enqueueBgIcon(el, pseudo, url) {
+    if (!engineActive || !el || !url) return;
+    let set = bgIconQueued.get(el);
+    if (!set) { set = new Set(); bgIconQueued.set(el, set); }
+    const key = `${pseudo || ""}|${url}`;
+    if (set.has(key)) return;
+    set.add(key);
+    bgIconQueue.push({ el, pseudo: pseudo || "", url });
+    if (!bgIconIdleId) bgIconIdleId = rIC(pumpBgIconQueue);
+  }
+
+  function pumpBgIconQueue(deadline) {
+    bgIconIdleId = 0;
+    if (!engineActive) { bgIconQueue.length = 0; return; }
+    while (bgIconQueue.length > 0 && bgIconActive < 3 && (!deadline || deadline.timeRemaining() > 2)) {
+      processBgIcon(bgIconQueue.shift());
+    }
+    if (bgIconQueue.length > 0 && bgIconActive < 3) {
+      bgIconIdleId = rIC(pumpBgIconQueue);
+    }
+  }
+
+  function applyBgIcon(job, uri) {
+    if (!uri || !engineActive || !job.el.isConnected) return;
+    const el = job.el;
+    const val = `url("${uri}")`;
+    if (job.pseudo) {
+      const attr = job.pseudo === "::before" ? "data-v-fbb" : "data-v-fba";
+      const pid = internGuard("", "bg", "", "", "", true, "", "", 15, val);
+      if (!pid) return;
+      const w = [];
+      w.push(el, attr, pid);
+      flushGuardSheets();
+      commitWriteTriples(w);
+      return;
+    }
+    // A framework re-render can overwrite the inline style; only re-apply when our data URI is gone.
+    const cur = el.style.getPropertyValue("background-image");
+    if (cur.includes(uri.slice(0, 64))) return;
+    const w = [];
+    w.push(el, "__inlBgi", val);
+    w.push(el, "data-v-obgi-key", tokens.fgHex);
+    commitWriteTriples(w);
+  }
+
+  function processBgIcon(job) {
+    if (!engineActive || !job.el.isConnected) return;
+    const ck = `${job.pseudo}|${job.url}|${tokens.fgHex}`;
+    if (bgIconCache.has(ck)) { applyBgIcon(job, bgIconCache.get(ck)); return; }
+    const abs = E.resolveUrl(job.url, location.href);
+    if (!/^(?:https?:|data:image\/)/i.test(abs)) { bgIconCache.set(ck, null); return; }
+    bgIconActive++;
+    try {
+      chrome.runtime.sendMessage({ type: "REWRITE_IMG", url: abs, settings: effective, mode: "bgIcon" }, (res) => {
+        bgIconActive--;
+        const uri = (!chrome.runtime.lastError && res && res.ok && typeof res.dataUri === "string" && res.dataUri.startsWith("data:")) ? res.dataUri : null;
+        if (bgIconCache.size > 160) bgIconCache.clear();
+        bgIconCache.set(ck, uri);
+        applyBgIcon(job, uri);
+        if (bgIconQueue.length && !bgIconIdleId) bgIconIdleId = rIC(pumpBgIconQueue);
+      });
+    } catch { bgIconActive--; }
   }
 
   function applyImgRewrite(img, origSrc, dataUri) {
@@ -3057,7 +3225,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   function clearDomMarks(scope) {
     if (!scope || !scope.querySelectorAll) return;
-    const marked = scope.querySelectorAll("[data-v-inl],[data-v-fb],[data-v-fbb],[data-v-fba],[data-v-fbi],[data-v-fbl],[data-v-img],[data-v-img-key]");
+    const marked = scope.querySelectorAll("[data-v-inl],[data-v-fb],[data-v-fbb],[data-v-fba],[data-v-fbi],[data-v-fbl],[data-v-img],[data-v-img-key],[data-v-obgi],[data-v-obgi-key]");
     for (let i = 0; i < marked.length; i++) {
       const m = marked[i];
       m.removeAttribute("data-v-inl");
@@ -3069,6 +3237,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       m.removeAttribute("data-v-fbl");
       m.removeAttribute("data-v-img");
       m.removeAttribute("data-v-img-key");
+      m.removeAttribute("data-v-obgi-key");
+      if (m.hasAttribute("data-v-obgi")) {
+        const ov = m.getAttribute("data-v-obgi");
+        if (ov) m.style.setProperty("background-image", ov, "important");
+        else m.style.removeProperty("background-image");
+        m.removeAttribute("data-v-obgi");
+      }
     }
     // Marks are gone, so the guards are gone: forget which rows were background-guarded or a
     // later re-enable would trust a guard that no longer paints.
@@ -3131,6 +3306,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (auditRaf) { cancelAnimationFrame(auditRaf); auditRaf = 0; }
     auditQueue.length = 0;
     mediaQueue.length = 0;
+    bgIconQueue.length = 0;
     pendingInlineEls.clear();
     pendingSubtrees.clear();
     if (mutObserver) { mutObserver.disconnect(); mutObserver = null; }

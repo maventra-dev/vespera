@@ -989,6 +989,32 @@
     return true;
   }
 
+  // Dark monochrome cutout ICON (Gmail `img.ajz` "show details" caret: src=cleardot.gif +
+  // background:url(black.png), star ::before, toolbar glyphs). Stricter than the wordmark
+  // cutout rule: the canvas must be mostly transparent and the solid ink almost entirely
+  // dark neutral, so color favicons, brand marks and dark photo/avatar cutouts are rejected.
+  function rewriteDarkIconRgbaPixels(data, width, height, tokens) {
+    const total = width * height;
+    if (total < 64 || width > 128 || height > 128) return false;
+    let transparentPx = 0, solidPx = 0, darkPx = 0, colorPx = 0, lightPx = 0;
+    for (let p = 0; p < data.length; p += 4) {
+      const a = data[p + 3];
+      if (a < 40) { transparentPx++; continue; }
+      if (a < 128) continue; // AA fringe: neither ink nor background
+      solidPx++;
+      const [L, oa, ob] = rgbToOklab(data[p], data[p + 1], data[p + 2]);
+      const C = Math.hypot(oa, ob);
+      if (C >= 0.05) colorPx++;
+      else if (L > 0.70) lightPx++;
+      else if (L < 0.55) darkPx++;
+    }
+    if (solidPx < 8 || darkPx < 8) return false;
+    if (transparentPx / total < 0.35) return false; // cutout icon, never a photo tile
+    if (darkPx / solidPx < 0.80) return false;      // dark neutral ink only
+    if (colorPx / solidPx > 0.10 || lightPx / solidPx > 0.12) return false;
+    return rewriteCutoutRgbaPixels(data, width, height, tokens);
+  }
+
   // Opaque "white plate" logo detection: white background + dark neutral wordmark,
   // almost no chromatic pixels (product photos / colorful badges are rejected).
   function isOpaqueWhitePlate(data, width, height) {
@@ -2068,6 +2094,7 @@
     rewriteSvgXml,
     rewriteInlineSvgDataUri,
     rewriteCutoutRgbaPixels,
+    rewriteDarkIconRgbaPixels,
     isOpaqueWhitePlate,
     rewriteDecls,
     parseCompactCss,
