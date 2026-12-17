@@ -3239,9 +3239,14 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       }
 
       // 5-point large-surface majority vote (immune to single dark cookie banners, buttons, or hero cards!)
+      // Each distinct surface element votes at most once: when one full-viewport hero covers all
+      // five points it is still a single dark block on a white page, not a native dark theme
+      // (stage4.com.tr inner pages: #0a0a0a hero over body #fff read as 5/6 dark and the site
+      // was auto-skipped, leaving the whole page white).
       const samples = [];
+      const seenSurfaces = new Set();
       if (mainL !== null) { samples.push(mainL); samples.push(mainL); }
-      if (bodyL !== null) samples.push(bodyL);
+      if (bodyL !== null) { samples.push(bodyL); seenSurfaces.add(document.body); }
 
       if (mainL === null && vw > 80 && vh > 80 && typeof document.elementFromPoint === "function") {
         const pts = [[0.10, 0.30], [0.50, 0.35], [0.90, 0.35], [0.25, 0.72], [0.75, 0.72]];
@@ -3260,7 +3265,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
             if (c && c.a >= 0.5) {
               const cr = cur.getBoundingClientRect();
               if (cur === document.body || (cr.width >= vw * 0.25 && cr.height >= 120)) {
-                samples.push(E.rgbToOklab(c.r, c.g, c.b)[0]);
+                if (!seenSurfaces.has(cur)) {
+                  seenSurfaces.add(cur);
+                  samples.push(E.rgbToOklab(c.r, c.g, c.b)[0]);
+                }
                 break;
               }
             }
