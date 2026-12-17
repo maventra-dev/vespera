@@ -211,20 +211,22 @@
       : (isOled ? 0.005 : 0.009) * (1 - clamp(warmth / 0.09, 0, 0.72));
 
     const fgRad = (warmth > 0.07 ? 80 : 254) * (Math.PI / 180);
-    const fgC = warmth > 0.07 ? clamp((warmth - 0.05) * 0.055, 0.004, 0.019) : 0.009;
+    const fgC = warmth > 0.07 ? clamp((warmth - 0.05) * 0.055, 0.004, 0.019) : 0.005;
 
     // Monotonic perceptual elevation in Oklab L: base < well < elev < control < border
+    // Cards sit barely above the canvas (native dark UIs separate with a 1px ring, not a lift);
+    // borders stay a fixed perceptual step above the card tier so rings never vanish.
     const baseL = isOled
-      ? clamp(0.145 + bgShift * 0.8, 0.0, 0.22)
+      ? clamp(0.162 + bgShift * 0.8, 0.0, 0.24)
       : clamp(0.226 + bgShift, 0.145, 0.31);
-    const wellL = clamp(baseL + (isOled ? 0.036 : 0.024), 0.12, 0.34);
-    const elevL = clamp(baseL + (isOled ? 0.070 : 0.054), 0.16, 0.37);
-    const ctrlL = clamp(elevL + 0.042, 0.22, 0.42);
-    const borderL = clamp(elevL + 0.078, 0.27, 0.46);
+    const wellL = clamp(baseL + (isOled ? 0.014 : 0.012), 0.12, 0.34);
+    const elevL = clamp(baseL + 0.020, 0.16, 0.37);
+    const ctrlL = clamp(elevL + 0.030, 0.22, 0.42);
+    const borderL = clamp(elevL + (isOled ? 0.145 : 0.105), 0.30, 0.46);
 
-    // Anti-halation text lightness (82% default -> Oklab L=0.848 ~ #cbd0d8, ~7.6:1 contrast!)
-    const fgTopL = clamp(0.74 + ((fgTone - 70) / 24) * 0.19 - (isOled && fgTone <= 85 ? 0.018 : 0), 0.72, 0.94);
-    const fgMutedL = clamp(fgTopL - 0.145, 0.57, 0.78);
+    // Text lightness follows fgTone but starts high: 82% default -> Oklab L=0.94 (~16:1 on #0d0e0e)
+    const fgTopL = clamp(0.89 + ((fgTone - 70) / 24) * 0.12, 0.86, 0.965);
+    const fgMutedL = clamp(fgTopL - 0.29, 0.58, 0.68);
 
     const [baseR, baseG, baseB] = oklchToRgb(baseL, bgC, bgRad);
     const [wellR, wellG, wellB] = oklchToRgb(wellL, bgC, bgRad);
@@ -727,9 +729,13 @@
       if (C < 0.048) {
         outH = tokens.fgRad;
         outC = tokens.fgC;
-        // Pure black (#000) -> fgTopL (~0.848); muted gray (#6b7280, L~0.55) -> fgMutedL (~0.703)
+        // Pure black -> fgTopL; #6f6f78-class muted gray (L~0.545) -> fgMutedL.
+        // S-curve: near-black theme ink lands on native-bright ink, mid grays on the muted tone,
+        // without dragging one toward the other (the old linear ramp left body text gray).
         const t = clamp(L / 0.68, 0, 1);
-        outL = tokens.fgTopL - Math.pow(t, 1.25) * (tokens.fgTopL - tokens.fgMutedL);
+        const ts = clamp((t - 0.35) / 0.45, 0, 1);
+        const w = ts * ts * (3 - 2 * ts);
+        outL = tokens.fgTopL - w * (tokens.fgTopL - tokens.fgMutedL);
       } else {
         // Colored dark text (links, prices, badges): lift lightness cleanly, clamp chroma for zero eye vibration
         outH = hRad;
@@ -826,11 +832,11 @@
     const [L, oa, ob] = rgbToOklab(c.r, c.g, c.b);
     const C = Math.hypot(oa, ob);
 
-    // CSS-background SVGs: neutral white plates / pale separators become dark surfaces
-    // (an <img> logo keeps its white artwork untouched — only background assets invert).
-    if (asBg && C < 0.03) {
-      if (L > 0.90) return tokens.wellHex;
-      if (L > 0.62) return tokens.borderHex;
+    // CSS-background SVGs: pure white plates become the dark surface. Pale neutral strokes
+    // (chart rules, rug hairlines, separators) are left alone: on a dark surface they are
+    // already the readable ink, and forcing them to borderHex erased line art entirely.
+    if (asBg && C < 0.03 && L > 0.90) {
+      return tokens.wellHex;
     }
     // Dark & mid-dark neutral monochrome strokes/fills (#000 .. #757575, incl. #0a0a0a, #0f172a, #484848, #666)
     if (C < 0.048 && L < 0.56) {
@@ -1328,7 +1334,10 @@
       const [L, oa, ob] = rgbToOklab(c.r, c.g, c.b);
       const C = Math.hypot(oa, ob);
       if (isRing && c.a >= 0.08 && (L >= 0.44 || (C < 0.04 && c.a <= 0.30))) {
-        const next = transformColor(tok, "border", tokens, false);
+        // A ring painted with the page/canvas colour (native dark UIs: box-shadow 0 0 0 2px var(--bg))
+        // must stay that colour; mapping it to borderHex drew a visible outline around the bar.
+        const ringRole = L < 0.34 || L >= 0.98 ? "bg" : "border";
+        const next = transformColor(tok, ringRole, tokens, false);
         if (next) { changed = true; return next; }
       } else if (isInsetFill && c.a >= 0.35 && L >= 0.62) {
         const next = transformColor(tok, "bg", tokens, false);
