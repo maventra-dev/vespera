@@ -60,7 +60,11 @@
     whitesmoke:0xf5f5f5,yellow:0xffff00,yellowgreen:0x9acd32,
     // System color keywords mapped cleanly for light-mode fallback
     canvas:0xffffff,window:0xffffff,field:0xffffff,buttonface:0xf0f0f0,
-    canvastext:0x111111,windowtext:0x111111,fieldtext:0x111111,buttontext:0x111111
+    canvastext:0x111111,windowtext:0x111111,fieldtext:0x111111,buttontext:0x111111,
+    // CSS Color 4 system colors (LinkText etc.): resolve to their default web palette so
+    // they get themed instead of silently passing through unparsed (dark-on-dark).
+    linktext:0x0000ee,visitedtext:0x551a8b,activetext:0xff0000,marktext:0x000000,mark:0xffff00,
+    buttonborder:0x767676
   };
 
   // Precomputed sRGB (0..255) -> linear LUT for ultra-fast Oklab conversion (zero Math.pow in hot loops!)
@@ -81,46 +85,64 @@
     return (s * 255 + 0.5) | 0;
   }
 
+  // Direct-mapped rgb->Oklab memo: colours repeat across roles/shadows/pixel audits,
+  // and each entry is a read-only triple, so sharing the array is safe.
+  const OKLAB_SLOTS = 2048;
+  const oklabSlotKeys = new Int32Array(OKLAB_SLOTS).fill(-1);
+  const oklabSlotVals = new Array(OKLAB_SLOTS);
+
   function rgbToOklab(r, g, b) {
+    const key = ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
+    const slot = (Math.imul(key + 1, 2654435761) >>> 0) & (OKLAB_SLOTS - 1);
+    if (oklabSlotKeys[slot] === key) return oklabSlotVals[slot];
     const lr = SRGB_TO_LIN[r & 255];
     const lg = SRGB_TO_LIN[g & 255];
     const lb = SRGB_TO_LIN[b & 255];
     const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
     const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
     const s = Math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
-    return [
+    const res = [
       0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
       1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
       0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
     ];
+    oklabSlotKeys[slot] = key;
+    oklabSlotVals[slot] = res;
+    return res;
   }
 
-  function oklabToLinRgb(L, a, b) {
+  function oklabToLinInto(L, a, b, out) {
     const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
     const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
     const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
     const l = l_ * l_ * l_;
     const m = m_ * m_ * m_;
     const s = s_ * s_ * s_;
-    return [
-      4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-      -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
-    ];
+    out[0] = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    out[1] = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    out[2] = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+  }
+
+  function oklabToLinRgb(L, a, b) {
+    const out = new Array(3);
+    oklabToLinInto(L, a, b, out);
+    return out;
   }
 
   // Gamut-preserving OKLCH -> sRGB (scales chroma down without shifting lightness L or hue h)
+  const linScratch = new Float64Array(3);
   function oklchToRgb(L, C, hRad) {
     L = clamp(L, 0, 1);
     if (L <= 0.0001) return [0, 0, 0];
     if (L >= 0.9999) return [255, 255, 255];
     if (C <= 0.0001) {
-      const [lr, lg, lb] = oklabToLinRgb(L, 0, 0);
-      return [linToSrgb8(lr), linToSrgb8(lg), linToSrgb8(lb)];
+      oklabToLinInto(L, 0, 0, linScratch);
+      return [linToSrgb8(linScratch[0]), linToSrgb8(linScratch[1]), linToSrgb8(linScratch[2])];
     }
     const cosH = Math.cos(hRad);
     const sinH = Math.sin(hRad);
-    let [lr, lg, lb] = oklabToLinRgb(L, C * cosH, C * sinH);
+    oklabToLinInto(L, C * cosH, C * sinH, linScratch);
+    let lr = linScratch[0], lg = linScratch[1], lb = linScratch[2];
     if (lr >= -0.001 && lr <= 1.001 && lg >= -0.001 && lg <= 1.001 && lb >= -0.001 && lb <= 1.001) {
       return [linToSrgb8(lr), linToSrgb8(lg), linToSrgb8(lb)];
     }
@@ -128,7 +150,8 @@
     let hi = C;
     for (let k = 0; k < 7; k++) {
       const mid = (lo + hi) * 0.5;
-      const [r, g, b] = oklabToLinRgb(L, mid * cosH, mid * sinH);
+      oklabToLinInto(L, mid * cosH, mid * sinH, linScratch);
+      const r = linScratch[0], g = linScratch[1], b = linScratch[2];
       if (r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1) {
         lo = mid;
         lr = r; lg = g; lb = b;
@@ -197,11 +220,19 @@
 
   function computeTokens(settings) {
     const s = settings || DEFAULTS.defaults;
-    const mode = s.mode || "smart";
+    // Settings arrive from storage/IPC: a non-finite or unknown value must fall back
+    // to the default instead of propagating NaN into every derived colour (#000000).
+    const numOr = (v, dflt) => {
+      const n = (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) ? Number(v) : NaN;
+      return Number.isFinite(n) ? n : dflt;
+    };
+    const mode = ["smart", "oled", "palette", "filter"].includes(s.mode) ? s.mode : "smart";
     const isOled = mode === "oled";
-    const bgShift = clamp(Number(s.bgTone ?? 0), -15, 15) * 0.0042;
-    const fgTone = clamp(Number(s.fgTone ?? 82), 70, 94);
-    const warmth = clamp(Number(s.warmth ?? 6), 0, 35) / 100;
+    const bgTone = clamp(numOr(s.bgTone, 0), -15, 15);
+    const bgShift = bgTone * 0.0042;
+    const fgTone = clamp(numOr(s.fgTone, 82), 70, 94);
+    const warmthPct = clamp(numOr(s.warmth, 6), 0, 35);
+    const warmth = warmthPct / 100;
 
     // Neutral slate (258 deg) gently rotating to warm paper-charcoal (76 deg) when warmth rises
     const wMix = warmth > 0.08 ? clamp((warmth - 0.08) / 0.27, 0, 1) : 0;
@@ -226,7 +257,11 @@
 
     // Text lightness follows fgTone but starts high: 82% default -> Oklab L=0.94 (~16:1 on #0d0e0e)
     const fgTopL = clamp(0.89 + ((fgTone - 70) / 24) * 0.12, 0.86, 0.965);
-    const fgMutedL = clamp(fgTopL - 0.29, 0.58, 0.68);
+    // Floor muted ink by WCAG bound against the brightest tier it renders on (elevL):
+    // at fgTone 70 + bgTone +15 the flat 0.58 floor fell to 3.34:1. elevL+0.40 keeps
+    // >=4.5:1 there while staying visibly below fgTopL. Default fgTone 82 is unaffected
+    // (fgTopL 0.95 - 0.29 = 0.66 > elevL+0.40 = 0.646).
+    const fgMutedL = clamp(Math.max(fgTopL - 0.29, elevL + 0.40), elevL + 0.12, Math.min(0.72, fgTopL - 0.12));
 
     const [baseR, baseG, baseB] = oklchToRgb(baseL, bgC, bgRad);
     const [wellR, wellG, wellB] = oklchToRgb(wellL, bgC, bgRad);
@@ -257,13 +292,32 @@
       border: `rgb(${bdR},${bdG},${bdB})`,
       fgPrimary: `rgb(${fgR},${fgG},${fgB})`,
       fgMuted: `rgb(${mutR},${mutG},${mutB})`,
-      cacheKey: `${mode}|${Number(s.bgTone ?? 0)}|${fgTone}|${Number(s.warmth ?? 6)}`
+      cacheKey: `${mode}|${bgTone}|${fgTone}|${warmthPct}`
     };
   }
 
   // ---------- Pure-JS CSS Color 3/4/5 Parser (Zero <canvas>!) ----------
 
   const parseCache = new Map();
+
+  const HEXVAL = new Uint8Array(128).fill(255);
+  for (let i = 0; i < 10; i++) HEXVAL[48 + i] = i;
+  for (let i = 0; i < 6; i++) { HEXVAL[97 + i] = 10 + i; HEXVAL[65 + i] = 10 + i; }
+  function hexByte(str, i) {
+    const a = str.charCodeAt(i), b = str.charCodeAt(i + 1);
+    if (a > 127 || b > 127) return -1;
+    const va = HEXVAL[a], vb = HEXVAL[b];
+    return va === 255 || vb === 255 ? -1 : (va << 4) | vb;
+  }
+
+  // Case-insensitive fn-name match without slice+toLowerCase (ASCII names only).
+  function fnEq(str, len, name) {
+    if (len !== name.length) return false;
+    for (let i = 0; i < len; i++) {
+      if ((str.charCodeAt(i) | 32) !== name.charCodeAt(i)) return false;
+    }
+    return true;
+  }
 
   function isTransparentKw(str) {
     if (!str) return false;
@@ -344,11 +398,22 @@
 
   function parseNum(tok, pctScale) {
     if (!tok) return NaN;
-    const s = tok.trim();
-    if (s === "none") return 0;
-    const n = parseFloat(s);
+    // Bounds instead of trim(): parseFloat skips leading space itself, and the
+    // trailing bound only decides the "%" test — identical results, no allocation.
+    // (A non-ASCII edge could be a Unicode space trim() would eat: keep the old path.)
+    if (tok.charCodeAt(0) > 127 || tok.charCodeAt(tok.length - 1) > 127) {
+      const s2 = tok.trim();
+      if (s2 === "none") return 0;
+      const n2 = parseFloat(s2);
+      return Number.isNaN(n2) ? NaN : (s2.endsWith("%") ? (n2 / 100) * pctScale : n2);
+    }
+    let s = 0, e = tok.length;
+    while (s < e && tok.charCodeAt(s) <= 32) s++;
+    while (e > s && tok.charCodeAt(e - 1) <= 32) e--;
+    if (e - s === 4 && tok.charCodeAt(s) === 110 && tok.charCodeAt(s + 1) === 111 && tok.charCodeAt(s + 2) === 110 && tok.charCodeAt(s + 3) === 101) return 0;
+    const n = parseFloat(tok);
     if (Number.isNaN(n)) return NaN;
-    return s.endsWith("%") ? (n / 100) * pctScale : n;
+    return e > s && tok.charCodeAt(e - 1) === 37 ? (n / 100) * pctScale : n;
   }
 
   // CIE Lab (D50) -> linear sRGB (D65 via Bradford adaptation) for CSS Color 4 lab()/lch()
@@ -386,31 +451,32 @@
     if (c0 === 35) { // '#'
       const len = str.length;
       if (len === 4 || len === 5) {
-        const r = parseInt(str[1] + str[1], 16);
-        const g = parseInt(str[2] + str[2], 16);
-        const b = parseInt(str[3] + str[3], 16);
-        const a = len === 5 ? parseInt(str[4] + str[4], 16) / 255 : 1;
-        if (!Number.isNaN(r | g | b) && !Number.isNaN(a) && /^#[0-9a-fA-F]{3,4}$/.test(str)) {
-          res = { r, g, b, a, alphaExpr: null };
+        const c1 = str.charCodeAt(1), c2 = str.charCodeAt(2), c3 = str.charCodeAt(3);
+        const c4 = len === 5 ? str.charCodeAt(4) : 48;
+        if (c1 < 128 && c2 < 128 && c3 < 128 && c4 < 128) {
+          const v1 = HEXVAL[c1], v2 = HEXVAL[c2], v3 = HEXVAL[c3], v4 = HEXVAL[c4];
+          if (v1 !== 255 && v2 !== 255 && v3 !== 255 && v4 !== 255) {
+            res = {
+              r: (v1 << 4) | v1, g: (v2 << 4) | v2, b: (v3 << 4) | v3,
+              a: len === 5 ? ((v4 << 4) | v4) / 255 : 1, alphaExpr: null
+            };
+          }
         }
       } else if (len === 7 || len === 9) {
-        if (/^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$/.test(str)) {
-          res = {
-            r: parseInt(str.slice(1, 3), 16),
-            g: parseInt(str.slice(3, 5), 16),
-            b: parseInt(str.slice(5, 7), 16),
-            a: len === 9 ? parseInt(str.slice(7, 9), 16) / 255 : 1,
-            alphaExpr: null
-          };
+        const r = hexByte(str, 1), g = hexByte(str, 3), b = hexByte(str, 5);
+        const a = len === 9 ? hexByte(str, 7) : 255;
+        if (r >= 0 && g >= 0 && b >= 0 && a >= 0) {
+          res = { r, g, b, a: len === 9 ? a / 255 : 1, alphaExpr: null };
         }
       }
     } else if (str.charCodeAt(str.length - 1) === 41) { // ends with ')'
       const paren = str.indexOf("(");
       if (paren > 1) {
-        const fn = str.slice(0, paren).toLowerCase();
+        const fnIsRgb = fnEq(str, paren, "rgb") || fnEq(str, paren, "rgba");
+        const fnIsLab = fnEq(str, paren, "lab");
         const inner = str.slice(paren + 1, -1).trim();
 
-        if (fn === "rgb" || fn === "rgba") {
+        if (fnIsRgb) {
           const sl = findTopSlash(inner);
           let parts, alphaTok = "";
           if (sl !== -1) {
@@ -429,7 +495,7 @@
               res = { r: clamp(Math.round(r), 0, 255), g: clamp(Math.round(g), 0, 255), b: clamp(Math.round(b), 0, 255), a: al.a, alphaExpr: al.expr };
             }
           }
-        } else if (fn === "hsl" || fn === "hsla") {
+        } else if (fnEq(str, paren, "hsl") || fnEq(str, paren, "hsla")) {
           const sl = findTopSlash(inner);
           let parts, alphaTok = "";
           if (sl !== -1) {
@@ -449,7 +515,7 @@
               res = { r, g, b, a: al.a, alphaExpr: al.expr };
             }
           }
-        } else if (fn === "hwb") {
+        } else if (fnEq(str, paren, "hwb")) {
           const sl = findTopSlash(inner);
           const parts = splitTopSpaces(sl !== -1 ? inner.slice(0, sl) : inner);
           if (parts.length === 3) {
@@ -474,7 +540,7 @@
               res = { r, g, b, a: al.a, alphaExpr: al.expr };
             }
           }
-        } else if (fn === "oklch") {
+        } else if (fnEq(str, paren, "oklch")) {
           const sl = findTopSlash(inner);
           const parts = splitTopSpaces(sl !== -1 ? inner.slice(0, sl) : inner);
           if (parts.length === 3 && !parts[0].includes("var(")) {
@@ -487,7 +553,7 @@
               res = { r, g, b, a: al.a, alphaExpr: al.expr };
             }
           }
-        } else if (fn === "oklab") {
+        } else if (fnEq(str, paren, "oklab")) {
           const sl = findTopSlash(inner);
           const parts = splitTopSpaces(sl !== -1 ? inner.slice(0, sl) : inner);
           if (parts.length === 3 && !parts[0].includes("var(")) {
@@ -500,13 +566,13 @@
               res = { r, g, b: b8, a: al.a, alphaExpr: al.expr };
             }
           }
-        } else if (fn === "lab" || fn === "lch") {
+        } else if (fnIsLab || fnEq(str, paren, "lch")) {
           const sl = findTopSlash(inner);
           const parts = splitTopSpaces(sl !== -1 ? inner.slice(0, sl) : inner);
           if (parts.length === 3 && !parts[0].includes("var(")) {
             const L = parseNum(parts[0], 100);
             let a, b;
-            if (fn === "lab") {
+            if (fnIsLab) {
               a = parseNum(parts[1], 125);
               b = parseNum(parts[2], 125);
             } else {
@@ -521,7 +587,7 @@
               res = { r, g, b: b8, a: al.a, alphaExpr: al.expr };
             }
           }
-        } else if (fn === "color") {
+        } else if (fnEq(str, paren, "color")) {
           const sl = findTopSlash(inner);
           const parts = splitTopSpaces(sl !== -1 ? inner.slice(0, sl) : inner);
           if (parts.length === 4) {
@@ -550,14 +616,14 @@
               }
             }
           }
-        } else if (fn === "light-dark") {
+        } else if (fnEq(str, paren, "light-dark")) {
           const segs = splitTopCommas(inner);
           if (segs.length === 2 && !segs[1].includes("var(")) {
             res = isTransparentKw(segs[1])
               ? { r: 0, g: 0, b: 0, a: 0, alphaExpr: null }
               : parseColor(segs[1]);
           }
-        } else if (fn === "color-mix") {
+        } else if (fnEq(str, paren, "color-mix")) {
           const segs = splitTopCommas(inner);
           if (segs.length === 3 && !inner.includes("var(") && !/currentcolor/i.test(inner)) {
             const parseStopColor = (tk) => isTransparentKw(tk) ? { r: 0, g: 0, b: 0, a: 0, alphaExpr: null } : parseColor(tk);
@@ -608,7 +674,12 @@
       }
     }
 
-    if (parseCache.size > 1200) parseCache.clear();
+    if (parseCache.size > 1200) {
+      // Evict the oldest quarter instead of clearing all: a clear-all at the cap
+      // thrashes every repeating colour once the working set passes ~1200 entries.
+      let drop = 300;
+      for (const k of parseCache.keys()) { parseCache.delete(k); if (--drop <= 0) break; }
+    }
     parseCache.set(str, res);
     return res;
   }
@@ -622,26 +693,48 @@
   // ---------- OKLCH Perceptual Color Transformer (Memoized per palette -> 15x faster emit!) ----------
 
   let xformCacheKey = "";
-  const xformCache = new Map();
+  // One Map per (role x preserveCascade x inGradient) combo for the four known roles:
+  // the cache key is then the raw colour alone (no template-string key per call).
+  // Unknown roles keep the legacy composite key in a fallback Map. Entries are a pure
+  // memo of transformColorUncached, so splitting/evicting them cannot change output.
+  const XF_EVICT_AT = 1024, XF_EVICT_N = 256;
+  const xfMaps = [];
+  for (let i = 0; i < 16; i++) xfMaps.push(new Map());
+  const xfFallback = new Map();
+  function xfEvict(map) {
+    if (map.size <= XF_EVICT_AT) return;
+    let drop = XF_EVICT_N;
+    for (const k of map.keys()) { map.delete(k); if (--drop <= 0) break; }
+  }
 
   function transformColor(raw, role, tokens, preserveCascade = false, inGradient = false) {
     if (!raw) return null;
     if (xformCacheKey !== tokens.cacheKey) {
-      xformCache.clear();
+      for (let i = 0; i < xfMaps.length; i++) xfMaps[i].clear();
+      xfFallback.clear();
       xformCacheKey = tokens.cacheKey;
     }
-    const ck = `${role[0]}${role.length}${preserveCascade ? 1 : 0}${inGradient ? 1 : 0}:${raw}`;
-    const hit = xformCache.get(ck);
+    const flagBits = (preserveCascade ? 2 : 0) + (inGradient ? 1 : 0);
+    let cache;
+    if (role === "bg") cache = xfMaps[flagBits];
+    else if (role === "bg-canvas") cache = xfMaps[4 + flagBits];
+    else if (role === "fg") cache = xfMaps[8 + flagBits];
+    else if (role === "border") cache = xfMaps[12 + flagBits];
+    else cache = xfFallback;
+    const key = cache === xfFallback ? `${role[0]}${role.length}${preserveCascade ? 1 : 0}${inGradient ? 1 : 0}:${raw}` : raw;
+    const hit = cache.get(key);
     if (hit !== undefined) return hit;
 
     const out = transformColorUncached(raw, role, tokens, preserveCascade, inGradient);
-    if (xformCache.size > 1024) xformCache.clear();
-    xformCache.set(ck, out);
+    if (cache.size > XF_EVICT_AT) xfEvict(cache);
+    cache.set(key, out);
     return out;
   }
 
   function transformColorUncached(raw, role, tokens, preserveCascade, inGradient) {
-    if (isTransparentKw(raw)) {
+    // isTransparentKw only matches strings <=16 chars after trim; skip the trim+lower
+    // for longer unpadded input (padded input still takes the full check).
+    if ((raw.length <= 16 || raw.charCodeAt(0) <= 32 || raw.charCodeAt(0) > 127 || raw.charCodeAt(raw.length - 1) <= 32 || raw.charCodeAt(raw.length - 1) > 127) && isTransparentKw(raw)) {
       if (inGradient) return `rgba(${tokens.elevR},${tokens.elevG},${tokens.elevB},0)`;
       return preserveCascade ? "transparent" : null;
     }
@@ -666,10 +759,38 @@
       if (!inGradient && !c.alphaExpr && c.a <= 0.16 && L >= 0.85 && C < 0.03) {
         return `rgba(255,255,255,${Number(clamp(c.a * 0.65, 0.03, 0.11).toFixed(3))})`;
       }
+      // Translucent dark overlays (hovers/divider scrims `rgba(0,0,0,0.04..0.12)`) composite
+      // INVISIBLY on an already-dark surface (ratio ~1.0): flip to a white highlight at the
+      // same perceptual weight so hover/focus states stay visible. Stronger scrims (>=0.3)
+      // stay dark — they already read as dimming on dark.
+      if (!inGradient && !c.alphaExpr && c.a >= 0.02 && c.a <= 0.16 && L <= 0.10 && C < 0.03) {
+        return `rgba(255,255,255,${Number(clamp(c.a * 0.85, 0.04, 0.12).toFixed(3))})`;
+      }
+      // Gradient scrims/veils over an unknown backdrop (QA: black scrim .45 over a light
+      // photo measured 3.35:1, translucent white veil over a brand bar 1.25:1): black
+      // scrim stops keep their hue but their alpha is strengthened so even a white
+      // backdrop composites dark enough for light ink (alpha 0 fade ends are left alone).
+      // Translucent near-white veil stops keep their original light veil instead of being
+      // crushed to a dark tint at the same alpha: a veil's contrast relationship is with
+      // the ink the backdrop pairing chooses (the content audit restores dark ink over
+      // bright brand backdrops), and crushing it made that pairing measure 1.25:1.
+      if (inGradient && !c.alphaExpr && c.a >= 0.015 && c.a < 0.98 && L >= 0.85 && C < 0.03) {
+        return formatRgb(c.r, c.g, c.b, c.a, c.alphaExpr);
+      }
+      if (inGradient && !c.alphaExpr && c.a >= 0.25 && c.a < 0.98 && L <= 0.10 && C < 0.03) {
+        return `rgba(0,0,0,${Number(clamp(1 - (1 - c.a) * 0.45, 0.68, 0.94).toFixed(3))})`;
+      }
       // Preserve genuinely dark surfaces & rich brand buttons (#5d3ebc purple, #1d4ed8 blue, #1e293b dark).
       // L 0.64 is the cut: below it the colour is a button/chip and reads fine as-is, above it a
       // saturated fill is a page-wide slab (orange hero band, yellow ribbon) that must go dark.
       if (L < 0.50 || (L < 0.64 && C >= 0.115)) {
+        // Gradient stops get no brand protection: a saturated stop too bright for light
+        // text (white ratio < ~4.5, i.e. luminance > 0.183) is darkened in-hue instead of
+        // passing through verbatim. Solid fills keep the preservation below (T20/buttons).
+        if (inGradient && L >= 0.50 && C >= 0.115 && rgbToLum(c.r, c.g, c.b) > 0.183) {
+          const [r, g, b] = oklchToRgb(clamp(L * 0.66, 0.36, 0.52), Math.min(C, 0.20), hRad);
+          return formatRgb(r, g, b, c.a, c.alphaExpr);
+        }
         // Calm overly glaring neon brand badges (e.g. bright #00e676 / #facc15) while keeping Trendyol #ff6000 vibrant
         if (L >= 0.68 && C >= 0.165) {
           const [r, g, b] = oklchToRgb(Math.min(L - 0.035, 0.65), Math.min(C, 0.175), hRad);
@@ -681,9 +802,24 @@
       // Bright saturated fills (orange gradient band #f07d00, #facc15 yellow ribbon, #86efac lime pill)
       // -> near-neutral dark tint. Low chroma on purpose: these slabs sit behind translucent
       // surfaces, and a saturated dark orange turns the whole page brown once it is halved.
+      // Primary brand fills (#ff6000 Trendyol orange, #00e676 neon green) are NOT page slabs:
+      // keep vivid brand colors at their own lightness; page-wide washes (#f07d00 hero band,
+      // #facc15 ribbon, #ffff00 body wash) still flatten into dark tints. inGradient stops
+      // need an explicit emit (no preserve flag reaches this branch).
       if (C >= 0.105 && L >= 0.64) {
-        const [r, g, b] = oklchToRgb(clamp(tokens.elevL + 0.040, 0.22, 0.30), clamp(C * 0.075, 0.006, 0.018), hRad);
-        return formatRgb(r, g, b, c.a, c.alphaExpr);
+        const isBrandVivid = c.r >= 200 && c.r > c.g + 60 && c.g < 160 && c.b < 96;
+        if (!isBrandVivid && (C <= 0.205 || L >= 0.80)) {
+          const [r, g, b] = oklchToRgb(clamp(tokens.elevL + 0.040, 0.22, 0.30), clamp(C * 0.075, 0.006, 0.018), hRad);
+          return formatRgb(r, g, b, c.a, c.alphaExpr);
+        }
+        // Vivid brand gradient stops (#ff6000/#ff8a00 measured 2.36:1 under white text):
+        // keep the hue, drop lightness into the legible-for-light-text band. Solid brand
+        // fills (buttons, T20) still pass through verbatim just below.
+        if (isBrandVivid && inGradient) {
+          const [r, g, b] = oklchToRgb(clamp(L * 0.66, 0.36, 0.52), Math.min(C, 0.20), hRad);
+          return formatRgb(r, g, b, c.a, c.alphaExpr);
+        }
+        return formatRgb(c.r, c.g, c.b, c.a, c.alphaExpr);
       }
 
       let outL, outC, outH;
@@ -759,6 +895,14 @@
         }
       }
       // Map ALL neutral mid-gray & light borders (L >= 0.42: catches #737373, #6b7280, #71717a, #808080, #d4d4d4, #e5e7eb, #fff!)
+      // Colored semantic borders (#dc2626/#4c8bf5/#f59e0b rings) keep their hue AND visibility:
+      // lifting them to the fg-text band (L 0.72-0.83) preserves the accent, unlike the
+      // neutral hairline mapping that crushes color to ~1.5:1 against elev.
+      if (C >= 0.10 && L >= 0.45) {
+        const outL = clamp(Math.max(L - 0.02, tokens.borderL + 0.30), 0.55, 0.78);
+        const [r, g, b] = oklchToRgb(outL, clamp(C * 0.85, 0.08, 0.16), hRad);
+        return formatRgb(r, g, b, c.a, c.alphaExpr);
+      }
       if (L >= 0.62 || (C < 0.045 && L >= 0.42)) {
         const outH = C < 0.045 ? tokens.bgRad : hRad;
         const outC = C < 0.045 ? tokens.bgC * 1.15 : clamp(C * 0.45, 0.02, 0.06);
@@ -774,7 +918,8 @@
       }
       // Tone down hyper-saturated orange/magenta wireframe borders slightly so card grids stay calm
       if (C > 0.155 && L > 0.45) {
-        const [r, g, b] = oklchToRgb(clamp(L - 0.05, 0.48, 0.64), 0.135, hRad);
+        const outL = clamp(Math.max(L - 0.02, tokens.borderL + 0.30), 0.55, 0.78);
+        const [r, g, b] = oklchToRgb(outL, clamp(C * 0.85, 0.08, 0.16), hRad);
         return formatRgb(r, g, b, c.a, c.alphaExpr);
       }
       return preserveCascade ? formatRgb(c.r, c.g, c.b, c.a, c.alphaExpr) : null;
@@ -1093,7 +1238,15 @@
     "counter-style", "view-transition", "position-try", "font-palette-values"
   ]);
 
-  const COLOR_TOKEN_RE = /#[0-9a-fA-F]{3,8}\b|(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color-mix|light-dark|color)\([^()]*(?:\([^()]*\)[^()]*)*\)|\b(?:transparent|white|snow|ivory|ghostwhite|whitesmoke|aliceblue|azure|beige|cornsilk|floralwhite|honeydew|lavender|lavenderblush|lemonchiffon|linen|mintcream|mistyrose|oldlace|papayawhip|seashell|lightgray|lightgrey|gainsboro|silver|black|dimgray|dimgrey|darkgray|darkgrey|gray|grey|slategray|slategrey|darkslategray|darkslategrey|canvas|window|field|buttonface|canvastext|windowtext|fieldtext|buttontext)\b/gi;
+  // Named-color alternation derived from NAMED_COLORS so a table entry can never again
+  // be unreachable inside gradients/shadows (previously ~116 names mapped in parseColor
+  // but silently leaked through transformGradient/transformShadow).
+  const COLOR_TOKEN_RE = new RegExp(
+    "#[0-9a-fA-F]{3,8}\\b" +
+    "|(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color-mix|light-dark|color)\\([^()]*(?:\\([^()]*\\)[^()]*)*\\)" +
+    "|\\b(?:" + Object.keys(NAMED_COLORS).join("|") + ")\\b",
+    "gi"
+  );
 
   const NON_COLOR_KW_RE = /^(?:none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset|thin|medium|thick|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|border-box|padding-box|content-box|text|auto|contain|cover|left|right|top|bottom|center|px|em|rem|vh|vw|svh|dvh|vmin|vmax|ch|ex|cm|mm|in|pt|pc|deg|rad|turn|grad|s|ms|currentcolor|inherit|initial|unset|revert|revert-layer)$/i;
 
@@ -1302,7 +1455,9 @@
     if (!val) return null;
     const stripped = val.replace(CSS_URL_GLOBAL_RE, " ").trim();
     if (!stripped) return null;
-    const parts = stripped.match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color-mix|light-dark|color|var)\([^()]*(?:\([^()]*\)[^()]*)*\)|#[0-9a-fA-F]{3,8}\b|[a-zA-Z]+/gi);
+    // Hyphenated keywords (no-repeat, border-box, ...) must stay one token, otherwise
+    // the trailing fragment ("no", "box") is mistaken for a colour and wins the scan.
+    const parts = stripped.match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color-mix|light-dark|color|var)\([^()]*(?:\([^()]*\)[^()]*)*\)|#[0-9a-fA-F]{3,8}\b|[a-zA-Z]+(?:-[a-zA-Z]+)*/gi);
     if (!parts) return null;
     for (let i = parts.length - 1; i >= 0; i--) {
       const p = parts[i];
@@ -1429,6 +1584,10 @@
       if (!raw) continue;
       const imp = d.imp ? "!important" : "";
 
+      // Blend/opacity neutralization for pseudo-decls captured in parseCompactCss (see there).
+      if (prop === "mix-blend-mode") { out.push("mix-blend-mode:normal!important"); continue; }
+      if (prop === "opacity") { out.push("opacity:1!important"); continue; }
+
       // Custom property definition (`--foo: #fff` or scoped alias `--_bu-bg: var(--_bu-bg-selected)`)
       if (prop.charCodeAt(0) === 45 && prop.charCodeAt(1) === 45) {
         if (prop.startsWith("--vsp-")) continue;
@@ -1520,6 +1679,11 @@
         }
         const res = resolveVars(raw, varMap, localVars);
         const next = transformColor(res, "fg", tokens, prop === "color");
+        if (next) out.push(`${prop}:${next}${imp}`);
+      } else if (prop === "accent-color") {
+        // accent-color was in COLOR_PROPS but never rewritten, so a page's dark accent
+        // (#333) painted near-black checkboxes/radios on the dark surface.
+        const next = transformColor(resolveVars(raw, varMap, localVars), "fg", tokens, false);
         if (next) out.push(`${prop}:${next}${imp}`);
       } else if (BORDER_LONGHANDS.has(prop)) {
         const liveBd = keepLiveVarExpr(raw, "border", varMap, definedVarSet, varRoles, tokens);
@@ -1715,7 +1879,14 @@
         if (c0 !== 45) { // not '-'
           if (lc0 === 97) { if ((src.charCodeAt(s + 1) | 32) !== 99) return; }        // only accent-color
           else if (lc0 === 102) { if ((src.charCodeAt(s + 1) | 32) !== 105) return; }  // only fill
-          else if (lc0 === 109) { if ((src.charCodeAt(s + 1) | 32) !== 97) return; }   // only mask*
+          else if (lc0 === 109) { // only mask* or mix-blend-mode
+            if ((src.charCodeAt(s + 1) | 32) !== 97) {
+              const bp = "mix-blend-mode";
+              let isBlend = true;
+              for (let bi = 1; bi < bp.length; bi++) { if ((src.charCodeAt(s + bi) | 32) !== bp.charCodeAt(bi)) { isBlend = false; break; } }
+              if (!isBlend) return;
+            }
+          }
           else if (lc0 === 116) { if ((src.charCodeAt(s + 1) | 32) !== 101 || (src.charCodeAt(s + 5) | 32) !== 100) return; } // only text-decoration-color
           else if (lc0 === 98 && (src.charCodeAt(s + 1) | 32) === 111 && (src.charCodeAt(s + 4) | 32) === 115 && (src.charCodeAt(s + 5) | 32) === 105) return; // box-sizing
           else if (lc0 !== 98 && lc0 !== 99 && lc0 !== 111 && lc0 !== 115 && lc0 !== 119 && lc0 !== 104) {
@@ -1756,6 +1927,28 @@
           }
           if (prop === "border-radius" || prop === "border-top-left-radius") {
             radStr = src.slice(colon + 1, e).trim();
+            return;
+          }
+          // Non-normal blend modes and mid-strength opacity on text-bearing rules break
+          // the transformed palette (multiply/difference over a darkened backdrop measured
+          // 1.02-2.66:1; opacity .35 text 2.93:1 and no fg colour can compensate a group
+          // opacity that low). Capture them as pseudo-decls; rewriteDecls neutralizes them.
+          // Opacity outside [0.30, 0.85) (hidden/disabled/subtle) and var()/calc() pass through.
+          if (prop === "mix-blend-mode" || prop === "opacity") {
+            const mv = stripComments(src.slice(colon + 1, e)).replace(/\s*!important\s*$/i, "").trim();
+            const low = mv.toLowerCase();
+            if (prop === "mix-blend-mode") {
+              if (low && low !== "normal" && !low.includes("var(") && !low.includes("calc(")) {
+                if (!decls) decls = [];
+                decls.push({ p: prop, v: low, imp: false });
+              }
+            } else if (/^\d*\.?\d+%?$/.test(low)) {
+              const on = low.endsWith("%") ? parseFloat(low) / 100 : parseFloat(low);
+              if (on >= 0.30 && on < 0.85) {
+                if (!decls) decls = [];
+                decls.push({ p: prop, v: String(on), imp: false });
+              }
+            }
             return;
           }
           if (!COLOR_PROPS.has(prop)) return;
@@ -1809,6 +2002,7 @@
         if (pDepth === 0 && c === 125) { // '}' ends this block!
           if (insideStyleRule && tokStart < i) flushDecl(tokStart, i);
           i++;
+          tokStart = i; // consumed: the EOF flush below must not re-flush this token (adds a stray '}')
           break;
         }
 
@@ -2039,15 +2233,45 @@
   function migrateConfig(raw) {
     const cfg = raw && typeof raw === "object" ? raw : {};
     const prev = cfg.schemaVersion || 0;
+    // Storage is an untrusted boundary: wrong-typed values (mode:123, fgTone:"x",
+    // globalEnabled:"false", sites:[...]) must degrade to defaults, not propagate.
+    const isPlain = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+    const NUM_KEYS = new Set(["bgTone", "fgTone", "warmth"]);
+    const BOOL_KEYS = new Set(["dimImages", "crispFonts", "protectMedia", "protectCanvas", "enabled"]);
+    const MODES = ["smart", "oled", "palette", "filter"];
+    function cleanSettings(src, base) {
+      const out = { ...base };
+      if (!isPlain(src)) return out;
+      for (const k in src) {
+        if (k === "mode") { if (MODES.includes(src[k])) out[k] = src[k]; }
+        else if (NUM_KEYS.has(k)) {
+          const rawN = src[k];
+          const n = (typeof rawN === "number" || (typeof rawN === "string" && rawN.trim() !== "")) ? Number(rawN) : NaN;
+          if (Number.isFinite(n)) out[k] = n;
+        }
+        else if (BOOL_KEYS.has(k)) { if (typeof src[k] === "boolean") out[k] = src[k]; }
+        else out[k] = src[k];
+      }
+      return out;
+    }
+    const top = {
+      uiLang: (cfg.uiLang === "en" || cfg.uiLang === "tr") ? cfg.uiLang : undefined,
+      globalEnabled: typeof cfg.globalEnabled === "boolean" ? cfg.globalEnabled : true,
+      listMode: cfg.listMode === "whitelist" ? "whitelist" : "all",
+      autoSkipDark: typeof cfg.autoSkipDark === "boolean" ? cfg.autoSkipDark : true
+    };
     if (prev >= SCHEMA_VERSION) {
+      const sites = {};
+      if (isPlain(cfg.sites)) {
+        for (const host in cfg.sites) {
+          if (isPlain(cfg.sites[host])) sites[host] = cleanSettings(cfg.sites[host], {});
+        }
+      }
       return {
         schemaVersion: SCHEMA_VERSION,
-        uiLang: cfg.uiLang,
-        globalEnabled: cfg.globalEnabled ?? true,
-        listMode: cfg.listMode || "all",
-        autoSkipDark: cfg.autoSkipDark ?? true,
-        defaults: { ...DEFAULTS.defaults, ...(cfg.defaults || {}) },
-        sites: cfg.sites && typeof cfg.sites === "object" ? cfg.sites : {}
+        ...top,
+        defaults: cleanSettings(cfg.defaults, DEFAULTS.defaults),
+        sites
       };
     }
     const cleanedSites = {};
@@ -2058,15 +2282,12 @@
     }
     // v7 -> v8 keeps every tuned slider (bgTone/fgTone/warmth/mode...) and site rule,
     // but drops the old implicit photo-softening default once.
-    const keepDefaults = prev === 7 && cfg.defaults && typeof cfg.defaults === "object" ? cfg.defaults : {};
-    const defaults = { ...DEFAULTS.defaults, ...keepDefaults };
+    const keepDefaults = prev === 7 && isPlain(cfg.defaults) ? cfg.defaults : {};
+    const defaults = cleanSettings(keepDefaults, DEFAULTS.defaults);
     if (prev === 7) defaults.dimImages = false;
     return {
       schemaVersion: SCHEMA_VERSION,
-      uiLang: cfg.uiLang,
-      globalEnabled: cfg.globalEnabled ?? true,
-      listMode: cfg.listMode || "all",
-      autoSkipDark: cfg.autoSkipDark ?? true,
+      ...top,
       defaults,
       sites: cleanedSites,
       __migrated: true

@@ -30,6 +30,8 @@
       whitelistLabel: "Sadece seçili sitelerde çalış",
       shortcutLabel: "Kısayol:",
       resetBtn: "Sıfırla",
+      globalToggleLabel: "Genel olarak aç/kapat",
+      langBtnLabel: "Dili değiştir (English)",
       unsupportedHost: "Desteklenmeyen sekme",
       unsupportedDesc: "Sadece web sayfalarında çalışır",
       offShort: "Kapalı",
@@ -70,6 +72,8 @@
       whitelistLabel: "Only run on enabled sites",
       shortcutLabel: "Shortcut:",
       resetBtn: "Reset",
+      globalToggleLabel: "Enable globally",
+      langBtnLabel: "Switch language (Türkçe)",
       unsupportedHost: "Unsupported tab",
       unsupportedDesc: "Works on http/https pages only",
       offShort: "Off",
@@ -98,6 +102,9 @@
   let needsReload = false;
   let editScope = "site";
   let liveTimer = 0;
+  let pendingCommit = null;
+
+  const setText = (el, v) => { if (el && el.textContent !== v) el.textContent = v; };
 
   const t = () => I18N[config.uiLang === "en" ? "en" : "tr"];
   const isWeb = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
@@ -140,30 +147,33 @@
 
   function render() {
     const tr = t();
-    $("langBtn").textContent = config.uiLang === "en" ? "EN" : "TR";
-    $("subTitle").textContent = tr.subTitle;
-    $("scopeSiteBtn").textContent = tr.scopeSite;
-    $("scopeGlobalBtn").textContent = tr.scopeGlobal;
-    $("engineLabel").textContent = tr.engineLabel;
-    $("mSmartTitle").textContent = tr.mSmartTitle;
-    $("mSmartDesc").textContent = tr.mSmartDesc;
-    $("mOledTitle").textContent = tr.mOledTitle;
-    $("mOledDesc").textContent = tr.mOledDesc;
-    $("mPaletteTitle").textContent = tr.mPaletteTitle;
-    $("mPaletteDesc").textContent = tr.mPaletteDesc;
-    $("mFilterTitle").textContent = tr.mFilterTitle;
-    $("mFilterDesc").textContent = tr.mFilterDesc;
-    $("bgToneLabel").textContent = tr.bgToneLabel;
-    $("fgToneLabel").textContent = tr.fgToneLabel;
-    $("warmthLabel").textContent = tr.warmthLabel;
-    $("dimImagesLabel").textContent = tr.dimImagesLabel;
-    $("crispFontsLabel").textContent = tr.crispFontsLabel;
-    $("protectMediaLabel").textContent = tr.protectMediaLabel;
-    $("protectCanvasLabel").textContent = tr.protectCanvasLabel;
-    $("autoSkipLabel").textContent = tr.autoSkipLabel;
-    $("whitelistLabel").textContent = tr.whitelistLabel;
-    $("shortcutLabel").textContent = tr.shortcutLabel;
-    $("resetBtn").textContent = tr.resetBtn;
+    document.documentElement.lang = config.uiLang === "en" ? "en" : "tr";
+    setText($("langBtn"), config.uiLang === "en" ? "EN" : "TR");
+    $("langBtn").setAttribute("aria-label", tr.langBtnLabel);
+    $("globalToggle").setAttribute("aria-label", tr.globalToggleLabel);
+    setText($("subTitle"), tr.subTitle);
+    setText($("scopeSiteBtn"), tr.scopeSite);
+    setText($("scopeGlobalBtn"), tr.scopeGlobal);
+    setText($("engineLabel"), tr.engineLabel);
+    setText($("mSmartTitle"), tr.mSmartTitle);
+    setText($("mSmartDesc"), tr.mSmartDesc);
+    setText($("mOledTitle"), tr.mOledTitle);
+    setText($("mOledDesc"), tr.mOledDesc);
+    setText($("mPaletteTitle"), tr.mPaletteTitle);
+    setText($("mPaletteDesc"), tr.mPaletteDesc);
+    setText($("mFilterTitle"), tr.mFilterTitle);
+    setText($("mFilterDesc"), tr.mFilterDesc);
+    setText($("bgToneLabel"), tr.bgToneLabel);
+    setText($("fgToneLabel"), tr.fgToneLabel);
+    setText($("warmthLabel"), tr.warmthLabel);
+    setText($("dimImagesLabel"), tr.dimImagesLabel);
+    setText($("crispFontsLabel"), tr.crispFontsLabel);
+    setText($("protectMediaLabel"), tr.protectMediaLabel);
+    setText($("protectCanvasLabel"), tr.protectCanvasLabel);
+    setText($("autoSkipLabel"), tr.autoSkipLabel);
+    setText($("whitelistLabel"), tr.whitelistLabel);
+    setText($("shortcutLabel"), tr.shortcutLabel);
+    setText($("resetBtn"), tr.resetBtn);
 
     $("globalToggle").checked = Boolean(config.globalEnabled);
     $("autoSkipDarkCheck").checked = Boolean(config.autoSkipDark);
@@ -172,43 +182,46 @@
     if (!activeHost && editScope === "site") editScope = "global";
     $("scopeSiteBtn").disabled = !activeHost;
     $("scopeSiteBtn").classList.toggle("active", editScope === "site");
+    $("scopeSiteBtn").setAttribute("aria-pressed", String(editScope === "site"));
     $("scopeGlobalBtn").classList.toggle("active", editScope === "global");
+    $("scopeGlobalBtn").setAttribute("aria-pressed", String(editScope === "global"));
 
     const info = siteActiveInfo();
     const s = targetSettings();
     const effMode = (activeHost && config.sites[activeHost] && config.sites[activeHost].mode) || config.defaults.mode;
 
     $("statusDot").classList.toggle("on", Boolean(info.active));
-    $("siteHost").textContent = activeHost || tr.unsupportedHost;
-    $("siteStatus").textContent = statusText(info.reason, info.active, effMode);
+    setText($("siteHost"), activeHost || tr.unsupportedHost);
+    setText($("siteStatus"), statusText(info.reason, info.active, effMode));
     $("siteStatus").classList.toggle("active", Boolean(info.active && !needsReload));
 
     const btn = $("siteToggleBtn");
     btn.disabled = !activeHost || !config.globalEnabled;
     if (!activeHost) {
-      btn.textContent = tr.offShort;
+      setText(btn, tr.offShort);
       btn.classList.add("off");
     } else if (info.active) {
-      btn.textContent = tr.disableOnSite;
+      setText(btn, tr.disableOnSite);
       btn.classList.add("off");
     } else {
-      btn.textContent = info.reason === "native_dark" ? tr.forceOnSite : tr.enableOnSite;
+      setText(btn, info.reason === "native_dark" ? tr.forceOnSite : tr.enableOnSite);
       btn.classList.remove("off");
     }
 
     for (const mb of modeBtns) {
       mb.classList.toggle("active", mb.dataset.mode === s.mode);
+      mb.setAttribute("aria-pressed", String(mb.dataset.mode === s.mode));
     }
 
     const bgT = Number(s.bgTone ?? 0);
     const fgT = Number(s.fgTone ?? 82);
     const wm = Number(s.warmth ?? 6);
     $("bgToneRange").value = bgT;
-    $("bgToneVal").textContent = bgT > 0 ? `+${bgT}` : String(bgT);
+    setText($("bgToneVal"), bgT > 0 ? `+${bgT}` : String(bgT));
     $("fgToneRange").value = fgT;
-    $("fgToneVal").textContent = `${fgT}%`;
+    setText($("fgToneVal"), `${fgT}%`);
     $("warmthRange").value = wm;
-    $("warmthVal").textContent = `${wm}%`;
+    setText($("warmthVal"), `${wm}%`);
 
     const isFilter = s.mode === "filter";
     const isSmart = s.mode === "smart" || s.mode === "oled";
@@ -242,13 +255,19 @@
     delete config.__migrated;
     render();
     const commit = () => {
+      if (pendingCommit === commit) pendingCommit = null;
+      if (liveTimer) { clearTimeout(liveTimer); liveTimer = 0; }
       chrome.storage.local.set(config, () => { void chrome.runtime.lastError; });
       pushToTab();
     };
     if (liveTimer) clearTimeout(liveTimer);
+    pendingCommit = commit;
     if (debounceMs > 0) liveTimer = setTimeout(commit, debounceMs);
     else commit();
   }
+
+  // Popup kapanırsa debounced slider yazımı kaybolmasın
+  window.addEventListener("pagehide", () => { if (pendingCommit) pendingCommit(); });
 
   function patchVisual(patch, debounceMs = 0) {
     if (editScope === "site" && activeHost) {
@@ -286,6 +305,10 @@
   $("bgToneRange").addEventListener("input", () => patchVisual({ bgTone: Number($("bgToneRange").value) }, 65));
   $("fgToneRange").addEventListener("input", () => patchVisual({ fgTone: Number($("fgToneRange").value) }, 65));
   $("warmthRange").addEventListener("input", () => patchVisual({ warmth: Number($("warmthRange").value) }, 65));
+  // Sürükleme bitince beklemeden yaz (popup hemen kapanırsa kayıp olmasın)
+  $("bgToneRange").addEventListener("change", () => patchVisual({ bgTone: Number($("bgToneRange").value) }));
+  $("fgToneRange").addEventListener("change", () => patchVisual({ fgTone: Number($("fgToneRange").value) }));
+  $("warmthRange").addEventListener("change", () => patchVisual({ warmth: Number($("warmthRange").value) }));
   $("dimImagesCheck").addEventListener("change", () => patchVisual({ dimImages: $("dimImagesCheck").checked }));
   $("crispFontsCheck").addEventListener("change", () => patchVisual({ crispFonts: $("crispFontsCheck").checked }));
   $("protectMediaCheck").addEventListener("change", () => patchVisual({ protectMedia: $("protectMediaCheck").checked }));

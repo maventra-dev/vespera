@@ -1,0 +1,14 @@
+{
+  "name": "vespera",
+  "version": "4.5.7",
+  "private": true,
+  "description": "Vespera — Zero-Lag Dark Mode (Manifest V3 browser extension)",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node scripts/check.mjs",
+    "check": "node scripts/check.mjs",
+    "build": "node scripts/build.mjs"
+  }
+}

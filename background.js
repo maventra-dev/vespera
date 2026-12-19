@@ -50,21 +50,80 @@ function dedupe(key, factory) {
   return p;
 }
 
-async function fetchResponse(url, accept, maxBytes) {
-  const headers = accept ? { Accept: accept } : undefined;
-  const attempt = async (credentials, cache) => {
-    const res = await fetch(url, { credentials, cache, headers });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const len = Number(res.headers.get("content-length") || 0);
-    if (len > maxBytes) throw new Error("TOO_LARGE");
-    return res;
-  };
+// Hard deadline for one fetch attempt (headers + body). A stylesheet/image the browser
+// already downloaded for the page itself answers in well under a second; anything still
+// trickling after 10 s is a hung origin, and waiting longer only parks the dedupe slot
+// (and the content script's inflight marker) forever. Callers already have fallbacks:
+// COMPILE_CSS negative-caches for 60 s and the viewport guard themes visible elements,
+// SVG/IMG rewrites are cosmetic. A later sync can still succeed after the window.
+const FETCH_TIMEOUT_MS = 10000;
+
+// Read a response body chunk by chunk and abort the download the moment the decoded
+// bytes cross the limit. A content-length check alone never fires for chunked (or
+// lying) responses: res.text()/arrayBuffer() buffered the whole body first
+// (measured: an 8 MB chunked stylesheet was downloaded in full before the size check).
+async function readLimitedBody(res, maxBytes) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) throw new Error("TOO_LARGE");
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
   try {
-    return await attempt("omit", "force-cache");
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* stream already torn down */ }
+        throw new Error("TOO_LARGE");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].byteLength; }
+  return out;
+}
+
+async function fetchLimited(url, accept, maxBytes, credentials, cache) {
+  const headers = accept ? { Accept: accept } : undefined;
+  const controller = new AbortController();
+  const timer = setTimeout(() => { try { controller.abort(); } catch { /* ignore */ } }, FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { credentials, cache, headers, signal: controller.signal });
+    if (!res.ok) { const e = new Error("HTTP " + res.status); e.status = res.status; throw e; }
+    const len = Number(res.headers.get("content-length") || 0);
+    if (len > maxBytes) {
+      try { controller.abort(); } catch { /* ignore */ }
+      throw new Error("TOO_LARGE");
+    }
+    const bytes = await readLimitedBody(res, maxBytes);
+    return { headers: res.headers, bytes };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchResponse(url, accept, maxBytes) {
+  try {
+    return await fetchLimited(url, accept, maxBytes, "omit", "force-cache");
   } catch (err) {
     if (err && err.message === "TOO_LARGE") throw err;
+    // No credential retry on timeout either: cookies do not un-hang a trickling origin,
+    // and a retry would double the occupied-slot time to 20 s. Fail fast to the callers'
+    // existing fallbacks; the 60 s negative cache bounds any retry storm.
+    if (err && err.name === "AbortError") throw err;
+    // A credential retry only helps auth-gated answers (401/403) or a bare network TypeError.
+    // A 404/410/5xx answer will not change with cookies; retrying it doubled every dead fetch.
+    if (err && err.status && err.status !== 401 && err.status !== 403) throw err;
   }
-  return await attempt("include", "default");
+  return await fetchLimited(url, accept, maxBytes, "include", "default");
 }
 
 function bufferToBase64(buf) {
@@ -81,19 +140,32 @@ async function handleCompileCss(msg) {
   const tokens = E.computeTokens(settings);
   const cacheKey = `css|${url}|${tokens.cacheKey}|${osPrefersDark ? 1 : 0}|${varHash || "0"}`;
   const cached = lruGet(cacheKey);
-  if (cached) return { ok: true, ...cached };
+  if (cached) {
+    // Negative entry: a stylesheet that failed recently. Serve the failure without re-fetching;
+    // content.js retries on every sync otherwise (measured: 2 fetches per message, unbounded).
+    if (cached.__neg) {
+      if (Date.now() - cached.t < 60000) return { ok: false };
+    } else {
+      return { ok: true, ...cached };
+    }
+  }
 
   return dedupe(cacheKey, async () => {
-    const res = await fetchResponse(url, "text/css,*/*;q=0.1", MAX_SINGLE_CSS_RAW);
-    const rawCss = await res.text();
-    if (!rawCss || rawCss.length * 2 > MAX_SINGLE_CSS_RAW) {
+    try {
+      const { bytes } = await fetchResponse(url, "text/css,*/*;q=0.1", MAX_SINGLE_CSS_RAW);
+      const rawCss = new TextDecoder().decode(bytes);
+      if (!rawCss || rawCss.length * 2 > MAX_SINGLE_CSS_RAW) {
+        return { ok: false };
+      }
+      const compiled = E.compileCssText(rawCss, url, settings, Boolean(osPrefersDark), extVars || null, extRoles || null);
+      // Estimate memory bytes of compact result (rawCss is freed immediately after return!)
+      const estBytes = (compiled.css.length * 2) + (compiled.usedVars.length * 40) + (compiled.svgUrls.length * 160) + 512;
+      lruSet(cacheKey, compiled, estBytes);
+      return { ok: true, ...compiled };
+    } catch {
+      lruSet(cacheKey, { __neg: true, t: Date.now() }, 64);
       return { ok: false };
     }
-    const compiled = E.compileCssText(rawCss, url, settings, Boolean(osPrefersDark), extVars || null, extRoles || null);
-    // Estimate memory bytes of compact result (rawCss is freed immediately after return!)
-    const bytes = (compiled.css.length * 2) + (compiled.usedVars.length * 40) + (compiled.svgUrls.length * 160) + 512;
-    lruSet(cacheKey, compiled, bytes);
-    return { ok: true, ...compiled };
   });
 }
 
@@ -107,8 +179,8 @@ async function handleRewriteSvg(msg) {
   if (cached !== undefined) return { ok: true, dataUri: cached };
 
   return dedupe(cacheKey, async () => {
-    const res = await fetchResponse(url, "image/svg+xml,text/xml,*/*;q=0.1", MAX_SINGLE_SVG_RAW);
-    const xml = await res.text();
+    const { bytes } = await fetchResponse(url, "image/svg+xml,text/xml,*/*;q=0.1", MAX_SINGLE_SVG_RAW);
+    const xml = new TextDecoder().decode(bytes);
     if (!xml || xml.length * 2 > MAX_SINGLE_SVG_RAW) {
       lruSet(cacheKey, null, 64);
       return { ok: true, dataUri: null };
@@ -129,17 +201,16 @@ async function handleRewriteImg(msg) {
   if (cached !== undefined) return { ok: true, dataUri: cached };
 
   return dedupe(cacheKey, async () => {
-    const res = await fetchResponse(url, "image/*,*/*;q=0.1", MAX_SINGLE_IMG_RAW);
-    const mime = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-    const buf = await res.arrayBuffer();
-    if (!buf || buf.byteLength === 0 || buf.byteLength > MAX_SINGLE_IMG_RAW) {
+    const { headers, bytes } = await fetchResponse(url, "image/*,*/*;q=0.1", MAX_SINGLE_IMG_RAW);
+    const mime = (headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_SINGLE_IMG_RAW) {
       lruSet(cacheKey, null, 64);
       return { ok: true, dataUri: null };
     }
 
     // Extensionless SVG URL served as image/svg+xml
     if (mime === "image/svg+xml" || /\.svg(?:$|[?#])/i.test(url)) {
-      const xml = new TextDecoder().decode(buf);
+      const xml = new TextDecoder().decode(bytes);
       const dataUri = E.rewriteSvgXml(xml, tokens);
       lruSet(cacheKey, dataUri, dataUri ? dataUri.length * 2 : 64);
       return { ok: true, dataUri };
@@ -155,7 +226,7 @@ async function handleRewriteImg(msg) {
       return { ok: false };
     }
 
-    const blob = new Blob([buf], { type: mime || "image/png" });
+    const blob = new Blob([bytes], { type: mime || "image/png" });
     let bmp;
     try {
       bmp = await createImageBitmap(blob);
@@ -281,10 +352,11 @@ async function handleImageStats(msg) {
   const hit = lruGet(cacheKey);
   if (hit !== undefined) return hit;
   try {
-    const res = await fetch(msg.url, { credentials: "omit", cache: "force-cache" });
-    if (!res.ok) return { ok: false };
-    const blob = await res.blob();
-    if (blob.size > 1_500_000) return { ok: false, tooLarge: true };
+    // Same bounded, timed read as fetchResponse: a chunked/no-length body is aborted at
+    // the limit instead of being buffered whole by res.blob() (measured: 4 MB pulled down
+    // before the size check ran).
+    const { headers, bytes } = await fetchLimited(msg.url, null, 1_500_000, "omit", "force-cache");
+    const blob = new Blob([bytes], { type: headers.get("content-type") || "" });
     const bmp = await createImageBitmap(blob);
     const bw = bmp.width || 0, bh = bmp.height || 0;
     const S = 16;
@@ -305,8 +377,8 @@ async function handleImageStats(msg) {
       : { ok: true, cov: +cov.toFixed(3), lum: +(((0.2126 * sr + 0.7152 * sg + 0.0722 * sb) / sa) / 255).toFixed(3), w: bw, h: bh };
     lruSet(cacheKey, out, 96);
     return out;
-  } catch {
-    return { ok: false };
+  } catch (err) {
+    return err && err.message === "TOO_LARGE" ? { ok: false, tooLarge: true } : { ok: false };
   }
 }
 

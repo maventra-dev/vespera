@@ -15,10 +15,10 @@ body {
 }
 
 .app {
-  padding: 13px 14px;
+  padding: 10px 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 7px;
 }
 
 .header {
@@ -138,6 +138,30 @@ h1 {
   background: #ffffff;
 }
 
+/* Klavye odağı: switch input'u 0 boyutlu/gizli olduğundan halkayı slider'a çiz */
+button:focus-visible,
+input[type="range"]:focus-visible,
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid #82b4ff;
+  outline-offset: 2px;
+}
+
+.switch input:focus-visible + .slider {
+  outline: 2px solid #82b4ff;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-dot,
+  .slider,
+  .slider::before,
+  .btn-primary,
+  .scope-pill,
+  .mode-btn {
+    transition: none;
+  }
+}
+
 .site-card {
   display: flex;
   align-items: center;
@@ -146,7 +170,7 @@ h1 {
   background: #20232a;
   border: 1px solid #2f343f;
   border-radius: 10px;
-  padding: 9px 11px;
+  padding: 8px 11px;
 }
 
 .site-info {
@@ -240,7 +264,7 @@ h1 {
   background: #20232a;
   border: 1px solid #2f343f;
   border-radius: 10px;
-  padding: 9px 11px;
+  padding: 8px 11px;
 }
 
 .panel-label {
@@ -249,7 +273,7 @@ h1 {
   color: #8f96a6;
   text-transform: uppercase;
   letter-spacing: 0.4px;
-  margin-bottom: 7px;
+  margin-bottom: 6px;
 }
 
 .mode-grid {
@@ -263,7 +287,7 @@ h1 {
   border-radius: 8px;
   background: #191c22;
   color: #cbd0d8;
-  padding: 7px 8px;
+  padding: 6px 8px;
   cursor: pointer;
   text-align: left;
   display: flex;
@@ -299,7 +323,7 @@ h1 {
 .sliders {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .slider-head {
@@ -307,7 +331,7 @@ h1 {
   justify-content: space-between;
   font-size: 11.5px;
   color: #cbd0d8;
-  margin-bottom: 3px;
+  margin-bottom: 2px;
 }
 
 .slider-head span {
@@ -326,7 +350,7 @@ input[type="range"] {
 .toggles {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
 }
 
 .check-row {

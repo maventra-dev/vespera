@@ -50,7 +50,7 @@ Load the cloned directory via `chrome://extensions` &rarr; **Load unpacked**. Af
 
 ```text
 vespera/
-├── manifest.json     # Manifest V3 (storage + activeTab, zero telemetry)
+├── manifest.json     # Manifest V3 (storage + activeTab + scripting, zero telemetry)
 ├── engine.js         # Pure-JS OKLCH color math + O(N) CSS diff compiler + SVG/raster rewriter
 ├── background.js     # Service Worker (6 MB shared LRU, CSS/SVG/OffscreenCanvas pipelines)
 ├── content.js        # adoptedStyleSheets manager + read->write viewport guard

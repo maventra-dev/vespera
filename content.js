@@ -57,7 +57,7 @@
     "EMBED", "MAP", "AREA", "BR", "WBR", "PARAM"
   ]);
   const FORM_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "BUTTON", "TD", "TH"]);
-  const INLINE_HINT_RE = /color|background|border|shadow|fill|stroke/i;
+  const INLINE_HINT_RE = /color|background|border|shadow|fill|stroke|opacity/i;
 
   // ---------- Core Base Stylesheet (Zero `filter:` on <html> in smart/oled -> 100% ClearType!) ----------
 
@@ -107,7 +107,7 @@ html[data-vsp="smart"] ::selection,html[data-vsp="oled"] ::selection,html[data-v
   background-color:rgba(88,154,230,.32);color:#eef1f6;
 }
 html[data-vsp="smart"] :is(input,textarea):not(#_vsp1#_vsp2#_vsp3)::placeholder,html[data-vsp="oled"] :is(input,textarea):not(#_vsp1#_vsp2#_vsp3)::placeholder,html[data-vsp="palette"] :is(input,textarea):not(#_vsp1#_vsp2#_vsp3)::placeholder{
-  color:var(--vsp-muted,#9ca3b0)!important;opacity:.88;
+  color:var(--vsp-muted,#9ca3b0)!important;opacity:1;
 }
 /* Gentle anti-glare photo softening (bitmap <img> only, 0 filter on text -> 100% ClearType!) */
 html[data-vsp="smart"][data-vsp-dim="1"] img:not([src$=".svg" i]):not([src*=".svg?" i]):not([src^="data:image/svg" i]):not([data-v-img]),
@@ -241,6 +241,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   const pendingVisibleEls = new Map(); // offscreen subtree root -> [doc top, doc bottom] when skipped
   let lastPendingLightCrawlAt = 0;     // throttles the layout-shift fallback crawl from lightWatchSample
   let lastMutAt = 0;                   // gates the per-pass text recheck after the page has gone quiet
+  let lastCssInJsCheckAt = 0;          // throttles the full stylesheet walk in the mutation callback
   let revealTimer = 0;
   let auditQueue = [];
   let auditRaf = 0;
@@ -366,6 +367,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // black out a page that is already painted.
   let curtainDropped = false;
   let curtainTimer = 0;
+  // Set in installEarlyBase, the moment the curtain actually goes up. The drop thresholds
+  // (260 ms minimum / 220 ms stable, in curtainTick) are measured from here, not from the
+  // first poll tick - which used to sit behind the config reply plus a 70 ms poll delay,
+  // adding ~85 ms of pure idle curtain-on-blank-screen to every cold page.
+  let curtainArmedAt = 0;
   // The curtain stays up while the parser is still loading or the page has not rendered any
   // content yet; 4 s is only the safety cap for an app that never renders.
   const CURTAIN_MAX_MS = 4000;
@@ -454,6 +460,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     (root.head || root).appendChild(st);
     earlyBaseEl = st;
     if (!curtainDropped) {
+      if (!curtainArmedAt) curtainArmedAt = performance.now();
       try { root.setAttribute("data-vsp-c", "1"); } catch { /* ignore */ }
       if (!curtainTimer) curtainTimer = setTimeout(curtainFailsafe, CURTAIN_MAX_MS);
     }
@@ -872,10 +879,21 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (s.disabled || s.__vsp || isEarlyBaseSheet(s)) continue;
       const owner = s.ownerNode;
       if (owner && owner.hasAttribute && owner.hasAttribute("data-vsp-fb")) continue;
+      if (opaqueSheets.has(s)) continue;
       const prev = localSheetState.get(s);
-      if (!prev) return false;
       let len;
-      try { len = s.cssRules.length; } catch { return false; }
+      // A cross-origin sheet's cssRules throw: cache it opaque (as hasCssInJsChanges does) and
+      // treat it as unchanged instead of forcing a full sync pass on every call. Its content can
+      // only change via the remote-compile path, which the syncKey (palette/OS/inline vars) gates.
+      try { len = s.cssRules.length; } catch {
+        // First opaque sighting: this sheet has never been sent to the remote compiler yet
+        // (it was still loading at the last sync, when cssRules was an empty list). Reporting
+        // "unchanged" here would strand it forever - the main loop's catch is what pushes it
+        // to pushRemote. Only sheets already known-opaque (already requested) are unchanged.
+        if (!opaqueSheets.has(s)) { opaqueSheets.add(s); return false; }
+        continue;
+      }
+      if (!prev) return false;
       if (prev.ruleLen !== len) return false;
       if (owner && owner.tagName === "STYLE") {
         const t = owner.textContent || "";
@@ -937,6 +955,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
             items.push({ kind: "local", sheet: s, entry });
           }
         } catch {
+          opaqueSheets.add(s);
           if (s.href && /^https?:\/\//i.test(s.href)) pushRemote(s.href, "");
         }
       }
@@ -1127,7 +1146,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         const prev = localSheetState.get(s);
         if (!prev && len > 0) return true;
         if (prev && prev.ruleLen !== len) return true;
-      } catch { opaqueSheets.add(s); /* cross-origin: don't pay the exception again */ }
+      } catch {
+        // First opaque sighting = never remote-compiled yet: report a change so the caller
+        // syncs and the main loop can pushRemote it (same trap as in sheetsUnchanged).
+        if (!opaqueSheets.has(s)) { opaqueSheets.add(s); return true; }
+        /* cross-origin: don't pay the exception again */
+      }
     }
     return false;
   }
@@ -1429,6 +1453,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (!el || el.nodeType !== 1 || el instanceof SVGElement) return;
     let rawBg = "", rawBgImg = "", rawFg = "", rawBd = "";
     let textFillFix = false;
+    let inlOpacityFix = false;
     const role = (el === document.documentElement || el === document.body) ? "bg-canvas" : "bg";
 
     if (el.hasAttribute("bgcolor")) {
@@ -1482,6 +1507,27 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           const r = E.resolveVars(bd, globalVars, null);
           if (E.transformColor(r, "border", tokens, false)) rawBd = r;
         }
+        // Inline opacity is the one hole the engine's rule-level neutralization cannot reach
+        // (it rewrites stylesheet rules only): nested inline 0.6 x 0.6 composites ink to
+        // 0.36 and no fg colour can compensate that. Mirror the engine range [0.30,0.85)
+        // (outside it opacity is intentional hidden/disabled/subtle state), and only on
+        // text-bearing elements that are not mid-transition/animation.
+        const opRaw = st.getPropertyValue("opacity").trim();
+        if (opRaw && el.disabled !== true && el.getAttribute("aria-disabled") !== "true" && /^[\d.]+%?$/.test(opRaw)) {
+          let opNum = parseFloat(opRaw);
+          if (opRaw.endsWith("%")) opNum /= 100;
+          if (opNum >= 0.30 && opNum < 0.85 &&
+            (FORM_TAGS.has(el.tagName) || el.tagName === "I" || hasDirectText(el) || (el.textContent || "").trim().length > 0)) {
+            let animated = false;
+            try {
+              const ocs = getComputedStyle(el);
+              const tDur = (ocs.transitionDuration || "").split(",").map((s) => parseFloat(s) || 0);
+              if (/(^|,)\s*(all|opacity)\s*($|,)/i.test(ocs.transitionProperty || "") && tDur.some((d) => d > 0)) animated = true;
+              if (!animated && ocs.animationName && ocs.animationName !== "none" && parseFloat(ocs.animationDuration) > 0) animated = true;
+            } catch { /* ignore */ }
+            if (!animated) inlOpacityFix = true;
+          }
+        }
       }
     }
 
@@ -1499,6 +1545,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     } else if (el.hasAttribute("data-v-inl")) {
       writes.push(el, "data-v-inl", null);
     }
+    if (inlOpacityFix) writes.push(el, "__inlOp", "1");
   }
 
   function commitWriteTriples(writes) {
@@ -1516,6 +1563,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         if (!el.hasAttribute("data-v-ofgf")) el.setAttribute("data-v-ofgf", el.style.getPropertyValue("-webkit-text-fill-color"));
         el.style.setProperty("color", val, "important");
         el.style.setProperty("-webkit-text-fill-color", val, "important");
+      } else if (attr === "__inlOp") {
+        el.setAttribute("data-v-oop", el.style.getPropertyValue("opacity"));
+        el.setAttribute("data-v-oopp", el.style.getPropertyPriority("opacity"));
+        el.style.setProperty("opacity", val, "important");
       } else if (attr.startsWith("__style:")) {
         el.style.setProperty(attr.slice(8), val);
       } else if (val === null) {
@@ -1569,6 +1620,149 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function contrastRatio(r1, g1, b1, r2, g2, b2) {
     const l1 = relLum255(r1, g1, b1), l2 = relLum255(r2, g2, b2);
     return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+
+  function compOver(fg, bg) {
+    const a = fg.a == null ? 1 : Math.min(1, Math.max(0, fg.a));
+    return { r: fg.r * a + bg.r * (1 - a), g: fg.g * a + bg.g * (1 - a), b: fg.b * a + bg.b * (1 - a) };
+  }
+
+  // Colour stops of a computed gradient, alpha included (a fully transparent stop is
+  // kept: composited over the backdrop below it becomes that backdrop, not nothing).
+  function parseGradientStops(bgImg) {
+    if (!bgImg || !/gradient\(/i.test(bgImg)) return null;
+    const cleaned = bgImg.replace(/url\([^)]*\)/gi, "");
+    const stops = [];
+    const re = /rgba?\([^)]*\)|#[0-9a-f]{3,8}\b|\btransparent\b/gi;
+    let m;
+    while ((m = re.exec(cleaned))) {
+      const c = m[0].toLowerCase() === "transparent" ? { r: 0, g: 0, b: 0, a: 0 } : E.parseColor(m[0]);
+      if (c) stops.push(c);
+    }
+    return stops.length ? stops : null;
+  }
+
+  function inkStatsOnPixels(px, ink, thr) {
+    const a = ink.a == null ? 1 : Math.min(1, Math.max(0, ink.a));
+    let pass = 0, sum = 0, min = Infinity;
+    for (let i = 0; i < px.length; i++) {
+      const bg = px[i];
+      const rr = contrastRatio(ink.r * a + bg.r * (1 - a), ink.g * a + bg.g * (1 - a), ink.b * a + bg.b * (1 - a), bg.r, bg.g, bg.b);
+      sum += rr;
+      if (rr < min) min = rr;
+      if (rr >= thr) pass++;
+    }
+    return { frac: px.length ? pass / px.length : 0, mean: px.length ? sum / px.length : 0, min: min === Infinity ? 0 : min };
+  }
+
+  function verbatimInk(c) {
+    if (c.a == null || c.a >= 0.99) {
+      return "!#" + [c.r, c.g, c.b].map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
+    }
+    return `!rgba(${Math.round(c.r)},${Math.round(c.g)},${Math.round(c.b)},${Number(c.a.toFixed(3))})`;
+  }
+
+  // Sibling <img>/<canvas> painted behind the text (hero/photo headers): the text's own
+  // ancestor chain is transparent, so the solid-backdrop walk sees the dark page and
+  // keeps light ink over a light photo. Returns the media element only when no solid or
+  // gradient layer between the text and the media already decides the backdrop (scrims).
+  const mediaSampleCache = new WeakMap();
+  function findMediaBehind(el, rect) {
+    let companion = el;
+    for (let level = 0; level < 3 && companion; level++) {
+      const cont = companion.parentElement;
+      if (!cont || cont === document.documentElement) return null;
+      const kids = cont.children;
+      if (kids && kids.length <= 24) {
+        for (let i = 0; i < kids.length; i++) {
+          const kid = kids[i];
+          if (kid === companion || kid.contains(el)) continue;
+          if (kid.tagName !== "IMG" && kid.tagName !== "CANVAS") continue;
+          let kr;
+          try { kr = kid.getBoundingClientRect(); } catch { continue; }
+          if (kr.width < 8 || kr.height < 8) continue;
+          const ix = Math.max(0, Math.min(rect.right, kr.right) - Math.max(rect.left, kr.left));
+          const iy = Math.max(0, Math.min(rect.bottom, kr.bottom) - Math.max(rect.top, kr.top));
+          if (ix * iy < 0.5 * rect.width * rect.height) continue;
+          let before = false;
+          try { before = Boolean(kid.compareDocumentPosition(companion) & Node.DOCUMENT_POSITION_FOLLOWING); } catch { /* ignore */ }
+          if (!before) {
+            let compAbove = false;
+            try { compAbove = getComputedStyle(companion).position !== "static"; } catch { /* ignore */ }
+            if (!compAbove) continue;
+          }
+          let blocked = false;
+          for (let n = el; n && n !== cont; n = n.parentElement) {
+            let ncs;
+            try { ncs = getComputedStyle(n); } catch { break; }
+            if (parseGradientStops(ncs.backgroundImage)) { blocked = true; break; }
+            const bc = E.parseColor(ncs.backgroundColor);
+            if (bc && bc.a >= 0.45) { blocked = true; break; }
+          }
+          if (blocked) return null;
+          return kid;
+        }
+      }
+      companion = cont;
+    }
+    return null;
+  }
+
+  // Pixels of the media region actually behind `rect` (object-fit aware), composited
+  // over the known solid under-colour. Null for unloaded/tainted (cross-origin) media:
+  // the caller then keeps the existing behaviour instead of guessing.
+  function sampleMediaPixels(media, rect, underRgb) {
+    let mr;
+    try { mr = media.getBoundingClientRect(); } catch { return null; }
+    const ix0 = Math.max(rect.left, mr.left), iy0 = Math.max(rect.top, mr.top);
+    const ix1 = Math.min(rect.right, mr.right), iy1 = Math.min(rect.bottom, mr.bottom);
+    if (ix1 <= ix0 || iy1 <= iy0 || mr.width <= 0 || mr.height <= 0) return null;
+    const isCanvas = media.tagName === "CANVAS";
+    const natW = isCanvas ? media.width : media.naturalWidth;
+    const natH = isCanvas ? media.height : media.naturalHeight;
+    if (!natW || !natH || (!isCanvas && !media.complete)) return null;
+    const fit = isCanvas ? "fill" : (getComputedStyle(media).objectFit || "fill");
+    let sx, sy, sw, sh;
+    if (fit === "cover" || fit === "contain") {
+      const scale = fit === "cover" ? Math.max(mr.width / natW, mr.height / natH) : Math.min(mr.width / natW, mr.height / natH);
+      const offX = (mr.width - natW * scale) / 2, offY = (mr.height - natH * scale) / 2;
+      sx = ((ix0 - mr.left) - offX) / scale;
+      sy = ((iy0 - mr.top) - offY) / scale;
+      sw = (ix1 - ix0) / scale;
+      sh = (iy1 - iy0) / scale;
+    } else {
+      sx = (ix0 - mr.left) / mr.width * natW;
+      sy = (iy0 - mr.top) / mr.height * natH;
+      sw = (ix1 - ix0) / mr.width * natW;
+      sh = (iy1 - iy0) / mr.height * natH;
+    }
+    sx = Math.max(0, Math.min(sx, natW - 1));
+    sy = Math.max(0, Math.min(sy, natH - 1));
+    sw = Math.max(1, Math.min(sw, natW - sx));
+    sh = Math.max(1, Math.min(sh, natH - sy));
+    const key = `${sx | 0},${sy | 0},${sw | 0},${sh | 0},${natW}x${natH}`;
+    let perMedia = mediaSampleCache.get(media);
+    const now = performance.now();
+    if (perMedia) {
+      const hit = perMedia.get(key);
+      if (hit && now - hit.at < 5000) return hit.px;
+    }
+    const W = 36, H = Math.max(8, Math.min(36, Math.round(36 * sh / Math.max(1, sw)) || 36));
+    const cv = document.createElement("canvas");
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.fillStyle = `rgb(${underRgb.r | 0},${underRgb.g | 0},${underRgb.b | 0})`;
+    ctx.fillRect(0, 0, W, H);
+    try { ctx.drawImage(media, sx, sy, sw, sh, 0, 0, W, H); } catch { return null; }
+    let data;
+    try { data = ctx.getImageData(0, 0, W, H).data; } catch { return null; }
+    const px = [];
+    for (let i = 0; i < data.length; i += 4) px.push({ r: data[i], g: data[i + 1], b: data[i + 2] });
+    if (!perMedia) { perMedia = new Map(); mediaSampleCache.set(media, perMedia); }
+    if (perMedia.size < 24) perMedia.set(key, { at: now, px });
+    else perMedia.set(key, { at: now, px });
+    return px;
   }
 
   function isSwitchKnobOrColorSwatch(el, rect, cs, bgParsed) {
@@ -2081,7 +2275,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // viewport has stayed clean for a stable window (or the hard cap fires), and darkens big
   // plates in the meantime.
   let curtainPoll = 0;
-  let curtainArmedAt = 0;
+  // curtainArmedAt is declared with the other curtain state above and set in installEarlyBase.
   let lastBigPlateAt = 0;
   function auditDrainCurtain() {
     if (!curtainDropped) curtainTick();
@@ -2111,10 +2305,15 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     // has finished parsing but its app has not rendered any content yet.
     const ready = document.readyState !== "loading" && pageHasVisibleContent();
     if (!big && ready && stable > 220 && now - curtainArmedAt > 260) { if (dropCurtain()) return; }
-    if (now - curtainArmedAt < CURTAIN_MAX_MS || provisionalDark) curtainPoll = setTimeout(curtainTick, 60);
+    // Next wake: while loading or a big plate is up, poll at 60 ms as before. Once the page
+    // is ready and clean, wake exactly when the 260/220 thresholds first hold instead of
+    // overshooting them by up to a full 60 ms poll interval on every fast page.
+    const wakeAt = Math.max(curtainArmedAt + 261, Math.max(lastBigPlateAt, curtainArmedAt) + 221);
+    const delay = big || !ready ? 60 : Math.min(60, Math.max(8, wakeAt - now));
+    if (now - curtainArmedAt < CURTAIN_MAX_MS || provisionalDark) curtainPoll = setTimeout(curtainTick, delay);
     // A parser that is still loading at the cap has not rendered its app yet; hold a little
     // longer (hard stop at 2x) instead of uncovering a blank shell that paints white later.
-    else if (document.readyState === "loading" && now - curtainArmedAt < CURTAIN_MAX_MS * 2) curtainPoll = setTimeout(curtainTick, 60);
+    else if (document.readyState === "loading" && now - curtainArmedAt < CURTAIN_MAX_MS * 2) curtainPoll = setTimeout(curtainTick, delay);
     else dropCurtain();
   }
 
@@ -2127,6 +2326,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let lightWatchTimer = 0;
   let lightWatchTicks = 0;
   let lightWatchRaf = 0;
+  let lastLightSampleAt = 0;
+  let lightKickTimer = 0;
   let lightShiftObs = null;
   let flashCoverUntil = 0;
   let flashCoverTimer = 0;
@@ -2156,6 +2357,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   function lightWatchSample() {
     if (!engineActive) return 0;
+    lastLightSampleAt = performance.now();
     const hits = sampleLightPatches();
     if (!hits.length) return 0;
     const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
@@ -2199,7 +2401,17 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   }
   // DOM mutation / layout shift hook: sample in the coming frame, before it is painted.
   function kickLightWatch() {
-    if (!engineActive || !curtainDropped || lightWatchRaf) return;
+    if (!engineActive || !curtainDropped || lightWatchRaf || lightKickTimer) return;
+    // A full 72-probe viewport sample ran on every animation frame while a framework was
+    // re-rendering (~50 ms/frame on heavy pages). Throttle mutation-triggered samples to
+    // 100 ms with a trailing timeout: isolated mutations still sample in the next frame
+    // (the gate only bites right after a sample), and the timer chain keeps sampling
+    // during a continuous mutation stream.
+    const wait = 100 - (performance.now() - lastLightSampleAt);
+    if (wait > 0) {
+      lightKickTimer = setTimeout(() => { lightKickTimer = 0; kickLightWatch(); }, wait);
+      return;
+    }
     lightWatchRaf = requestAnimationFrame(lightWatchSampleRaf);
   }
   function startLightWatch() {
@@ -2219,6 +2431,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   function stopLightWatch() {
     if (lightWatchTimer) { clearTimeout(lightWatchTimer); lightWatchTimer = 0; }
     if (lightWatchRaf) { cancelAnimationFrame(lightWatchRaf); lightWatchRaf = 0; }
+    if (lightKickTimer) { clearTimeout(lightKickTimer); lightKickTimer = 0; }
     if (flashCoverTimer) { clearTimeout(flashCoverTimer); flashCoverTimer = 0; }
     try { const r = document.documentElement; if (r && r.hasAttribute("data-vsp-c")) r.removeAttribute("data-vsp-c"); } catch { /* ignore */ }
     if (lightShiftObs) { try { lightShiftObs.disconnect(); } catch { /* ignore */ } lightShiftObs = null; }
@@ -2672,11 +2885,41 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           const bgParsed = effBgStr ? E.parseColor(effBgStr) : null;
           const darkInkOk = Boolean(bgParsed && bgParsed.a >= 0.85 &&
             contrastRatio(20, 21, 23, bgParsed.r, bgParsed.g, bgParsed.b) >= 4.6);
-          if (fL < 0.55) {
+          const ownGuard = guardById.get(el.getAttribute("data-v-fb") || "");
+          const ownHasFg = Boolean(ownGuard && ownGuard.fg);
+          // Photo/canvas sibling backdrop: sample the actual pixels behind this text.
+          // The solid-backdrop walk above cannot see a sibling <img>/<canvas>, so light
+          // ink survived over a light photo (1.01-1.15:1). dimImages/protectCanvas
+          // defaults stay untouched; this only re-picks the ink when the sampled pixels
+          // prove the current one clashes. Scrims between text and media block sampling
+          // inside findMediaBehind, so scrimmed cases keep their existing behaviour.
+          let mediaHandled = false;
+          if (rect && !fbBg && !isIconCarrier && (hasDirectText(el) || FORM_TAGS.has(tag))) {
+            const mediaEl = findMediaBehind(el, rect);
+            if (mediaEl) {
+              const underRgb = bgParsed || { r: tokens.baseR, g: tokens.baseG, b: tokens.baseB, a: 1 };
+              const mpx = sampleMediaPixels(mediaEl, rect, underRgb);
+              if (mpx && mpx.length >= 16) {
+                mediaHandled = true;
+                const mThr = (parseFloat(cs.fontSize) || 16) >= 24 || ((parseFloat(cs.fontSize) || 16) >= 18.66 && (parseInt(cs.fontWeight) || 400) >= 700) ? 3.0 : 4.5;
+                const curSt = inkStatsOnPixels(mpx, fc, mThr);
+                const darkSt = inkStatsOnPixels(mpx, { r: 20, g: 21, b: 23, a: 1 }, mThr);
+                const whiteSt = inkStatsOnPixels(mpx, { r: 255, g: 255, b: 255, a: 1 }, mThr);
+                const whiteWins = whiteSt.frac > darkSt.frac || (whiteSt.frac === darkSt.frac && whiteSt.mean > darkSt.mean);
+                const bestSt = whiteWins ? whiteSt : darkSt;
+                if (bestSt.frac > curSt.frac) {
+                  fbFg = whiteWins ? "!#ffffff" : "!#141517";
+                } else if (ownHasFg && (fbBg || fbBgImg)) {
+                  fbFg = verbatimInk(fc);
+                }
+              }
+            }
+          }
+          if (!mediaHandled && fL < 0.55) {
             // Keep crisp dark text if sitting on a preserved bright orange/yellow/lime brand bar!
             const onPhoto = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent") && !isIconCarrier;
             if (!onPhoto && !onBrightBrand) fbFg = rawFgCol;
-          } else if (fL >= 0.66 && !fbBg && !isIconCarrier) {
+          } else if (!mediaHandled && fL >= 0.66 && !fbBg && !isIconCarrier) {
             if (onBrightBrand) {
               // Washed-out white/gray text on bright orange/yellow/cyan bar (e.g. Hacker News #ff6600, Bootstrap warning) -> crisp dark ink!
               if ((fL - effL) < 0.26 || darkInkOk) fbFg = "!#141517";
@@ -2694,6 +2937,46 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               // pick whichever ink actually measures AA instead of trusting a light/dark guess.
               if (darkInkOk) fbFg = "!#141517";
               else if (contrastRatio(255, 255, 255, bgParsed.r, bgParsed.g, bgParsed.b) >= 4.5) fbFg = "!#ffffff";
+            }
+          }
+          // Alpha-gradient recovery, decided on composited stops: a translucent veil
+          // stop over a bright brand bar reads near-white, so the solid ancestor colour
+          // alone picks the wrong ink; and once a dark-ink guard is in place the next
+          // pass read THAT as the page ink and overwrote it with a bgImg-only guard
+          // (dark<->light oscillation). Evaluate every stop composited over the solid
+          // beneath the gradient instead: transparent stops become that solid, never
+          // skipped. Current ink passing every stop is kept (and preserved verbatim
+          // through a same-pass bg guard rewrite); otherwise the ink passing the most
+          // stops wins, then mean ratio, then dark deterministically.
+          if (!fbBg && !mediaHandled) {
+            let gradStops = null, gradNodeBg = null, belowSolid = null;
+            for (let gn = el, hop = 0; hop < 12 && gn && gn.nodeType === 1; hop++, gn = gn.parentElement) {
+              const gcs = gn === el ? cs : getComputedStyle(gn);
+              if (!gradStops) {
+                const stp = parseGradientStops(gcs.backgroundImage);
+                if (stp) { gradStops = stp; gradNodeBg = E.parseColor(gcs.backgroundColor); continue; }
+                const sc0 = E.parseColor(gcs.backgroundColor);
+                if (sc0 && sc0.a >= 0.98) break;
+              } else {
+                const sc0 = E.parseColor(gcs.backgroundColor);
+                if (sc0 && sc0.a >= 0.45) { belowSolid = sc0; break; }
+              }
+            }
+            if (gradStops) {
+              const baseUnder = belowSolid || { r: tokens.baseR, g: tokens.baseG, b: tokens.baseB, a: 1 };
+              const gUnder = gradNodeBg && gradNodeBg.a > 0.001 ? compOver(gradNodeBg, baseUnder) : baseUnder;
+              const gbgs = gradStops.map((st) => compOver(st, gUnder));
+              const gFs = parseFloat(cs.fontSize) || 16;
+              const gThr = gFs >= 24 || (gFs >= 18.66 && (parseInt(cs.fontWeight) || 400) >= 700) ? 3.0 : 4.5;
+              const gCur = inkStatsOnPixels(gbgs, fc, gThr);
+              if (gCur.frac >= 0.999) {
+                fbFg = "";
+                if (ownHasFg && (fbBg || fbBgImg)) fbFg = verbatimInk(fc);
+              } else {
+                const gDark = inkStatsOnPixels(gbgs, { r: 20, g: 21, b: 23, a: 1 }, gThr);
+                const gWhite = inkStatsOnPixels(gbgs, { r: 255, g: 255, b: 255, a: 1 }, gThr);
+                fbFg = (gWhite.frac > gDark.frac || (gWhite.frac === gDark.frac && gWhite.mean > gDark.mean)) ? "!#ffffff" : "!#141517";
+              }
             }
           }
         }
@@ -3150,7 +3433,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           if (engineActive && sr.host && sr.host.isConnected) syncShadowRoot(sr, osDarkNow);
         }
       }
-      if (!needSync && addedEl && hasCssInJsChanges()) needSync = true;
+      // The full sheet walk ran on every mutation batch; on a re-rendering SPA that is dozens of
+      // walks per second for a check that the load timers and interaction hook also cover. Gate
+      // it to 400 ms: in-place CSS-in-JS rule edits are still caught, just not frame-by-frame.
+      if (!needSync && addedEl && lastMutAt - lastCssInJsCheckAt > 400) {
+        lastCssInJsCheckAt = lastMutAt;
+        if (hasCssInJsChanges()) needSync = true;
+      }
       if (needSync) scheduleSheetSync();
       if ((pendingInlineEls.size > 0 || pendingSubtrees.size > 0) && !mutFlushTimer) {
         // While the parser is streaming, coalesce mutations into one 80 ms batch. After load,
@@ -3383,7 +3672,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
     const svgRoots = scope.querySelectorAll("[data-v-svg]");
     for (let i = 0; i < svgRoots.length; i++) svgRoots[i].removeAttribute("data-v-svg");
-    const inlPatched = scope.querySelectorAll("[data-v-obg],[data-v-ofg],[data-v-ofgf]");
+    const inlPatched = scope.querySelectorAll("[data-v-obg],[data-v-ofg],[data-v-ofgf],[data-v-oop]");
     for (let i = 0; i < inlPatched.length; i++) {
       const n = inlPatched[i];
       if (n.hasAttribute("data-v-obg")) {
@@ -3403,6 +3692,14 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         if (ovf) n.style.setProperty("-webkit-text-fill-color", ovf, "important");
         else n.style.removeProperty("-webkit-text-fill-color");
         n.removeAttribute("data-v-ofgf");
+      }
+      if (n.hasAttribute("data-v-oop")) {
+        const ov = n.getAttribute("data-v-oop");
+        const ovp = n.getAttribute("data-v-oopp") || "";
+        n.style.removeProperty("opacity");
+        if (ov) n.style.setProperty("opacity", ov, ovp);
+        n.removeAttribute("data-v-oop");
+        n.removeAttribute("data-v-oopp");
       }
     }
   }
@@ -3488,7 +3785,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       // The curtain poll must start as soon as the engine owns the page: on heavy hydration
       // sites the audit queue drains a second later, and waiting for it held the curtain far
       // longer than the white plate itself lived.
-      startCurtainPoll(70);
+      startCurtainPoll(0);
       // Attach coreSheet immediately at document_start -> 0 ms white flash!
       if (document.readyState === "loading") {
         applyAdoptedList(document, [coreSheet]);
@@ -3630,7 +3927,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     startRootThemeWatcher();
     if (engineActive) {
       seedSurfaces();
-      startCurtainPoll(80);
+      startCurtainPoll(0);
       // Hydration replaces the shell at unpredictable times: re-seed a few times instead of
       // trusting the DOM shape that existed at DOMContentLoaded.
       for (const d of [160, 420, 900, 1700]) {

@@ -11,16 +11,16 @@
   <div class="app">
     <header class="header">
       <div class="brand">
-        <span class="brand-dot" id="statusDot"></span>
+        <span class="brand-dot" id="statusDot" aria-hidden="true"></span>
         <div>
-          <h1>Vespera <span class="ver">v4.4.8</span></h1>
+          <h1>Vespera <span class="ver">v4.5.7</span></h1>
           <div class="subtitle" id="subTitle">OKLCH &middot; %100 ClearType</div>
         </div>
       </div>
       <div class="header-right">
-        <button class="lang-btn" id="langBtn" title="Dil / Language">TR</button>
+        <button type="button" class="lang-btn" id="langBtn" title="Dil / Language" aria-label="Dili değiştir (English)">TR</button>
         <label class="switch" id="globalSwitchTitle" title="Genel olarak aç/kapat">
-          <input type="checkbox" id="globalToggle">
+          <input type="checkbox" id="globalToggle" aria-label="Genel olarak aç/kapat">
           <span class="slider"></span>
         </label>
       </div>
@@ -31,30 +31,30 @@
         <div class="site-host" id="siteHost">...</div>
         <div class="site-status" id="siteStatus">...</div>
       </div>
-      <button class="btn-primary" id="siteToggleBtn">...</button>
+      <button type="button" class="btn-primary" id="siteToggleBtn" disabled>...</button>
     </section>
 
     <section class="scope-bar">
-      <button class="scope-pill active" data-scope="site" id="scopeSiteBtn">Sadece bu site</button>
-      <button class="scope-pill" data-scope="global" id="scopeGlobalBtn">Genel varsayılan</button>
+      <button type="button" class="scope-pill active" data-scope="site" id="scopeSiteBtn" aria-pressed="true">Sadece bu site</button>
+      <button type="button" class="scope-pill" data-scope="global" id="scopeGlobalBtn" aria-pressed="false">Genel varsayılan</button>
     </section>
 
     <section class="panel">
       <div class="panel-label" id="engineLabel">Karartma Motoru</div>
       <div class="mode-grid">
-        <button class="mode-btn" data-mode="smart">
+        <button type="button" class="mode-btn" data-mode="smart" aria-pressed="true">
           <span class="mode-title" id="mSmartTitle">Doğal Koyu</span>
           <span class="mode-desc" id="mSmartDesc">OKLCH mat &middot; Göz dostu</span>
         </button>
-        <button class="mode-btn" data-mode="oled">
+        <button type="button" class="mode-btn" data-mode="oled" aria-pressed="false">
           <span class="mode-title" id="mOledTitle">OLED Siyah</span>
           <span class="mode-desc" id="mOledDesc">Derin zemin &middot; Katmanlı kart</span>
         </button>
-        <button class="mode-btn" data-mode="palette">
+        <button type="button" class="mode-btn" data-mode="palette" aria-pressed="false">
           <span class="mode-title" id="mPaletteTitle">Sade Palet</span>
           <span class="mode-desc" id="mPaletteDesc">Statik CSS</span>
         </button>
-        <button class="mode-btn" data-mode="filter">
+        <button type="button" class="mode-btn" data-mode="filter" aria-pressed="false">
           <span class="mode-title" id="mFilterTitle">GPU Filtre</span>
           <span class="mode-desc" id="mFilterDesc">WebGL / Yedek</span>
         </button>
@@ -67,21 +67,21 @@
           <label for="bgToneRange" id="bgToneLabel">Zemin Tonu</label>
           <span id="bgToneVal">0</span>
         </div>
-        <input type="range" id="bgToneRange" min="-15" max="15" step="1" value="0">
+        <input type="range" id="bgToneRange" min="-15" max="15" step="1" value="0" aria-describedby="bgToneVal">
       </div>
       <div class="slider-row">
         <div class="slider-head">
           <label for="fgToneRange" id="fgToneLabel">Yazı Parlaklığı</label>
           <span id="fgToneVal">82%</span>
         </div>
-        <input type="range" id="fgToneRange" min="70" max="94" step="1" value="82">
+        <input type="range" id="fgToneRange" min="70" max="94" step="1" value="82" aria-describedby="fgToneVal">
       </div>
       <div class="slider-row">
         <div class="slider-head">
           <label for="warmthRange" id="warmthLabel">Sıcaklık (Mavi Işık)</label>
           <span id="warmthVal">6%</span>
         </div>
-        <input type="range" id="warmthRange" min="0" max="35" step="1" value="6">
+        <input type="range" id="warmthRange" min="0" max="35" step="1" value="6" aria-describedby="warmthVal">
       </div>
     </section>
 
@@ -114,7 +114,7 @@
 
     <footer class="footer">
       <div class="shortcut"><span id="shortcutLabel">Kısayol:</span> <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd></div>
-      <button class="btn-ghost" id="resetBtn">Sıfırla</button>
+      <button type="button" class="btn-ghost" id="resetBtn">Sıfırla</button>
     </footer>
   </div>
   <script src="engine.js"></script>
