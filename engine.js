@@ -819,6 +819,16 @@
           const [r, g, b] = oklchToRgb(clamp(L * 0.66, 0.36, 0.52), Math.min(C, 0.20), hRad);
           return formatRgb(r, g, b, c.a, c.alphaExpr);
         }
+        // Solid vivid fills emitted WITHOUT cascade preservation (content-guard path,
+        // preserveCascade=false) carry no author fg pairing: the fg transform lifts
+        // dark ink to the bright band, and bright-on-vivid measures ~2.5-3:1 (HN
+        // #ff6600 bar). Same legibility bound as gradient stops above: when light
+        // ink cannot read the fill (lum > 0.183) darken in-hue instead of verbatim.
+        // Cascade-preserved fills (T20 #ff6000 buttons) keep strict verbatim.
+        if (isBrandVivid && !preserveCascade && rgbToLum(c.r, c.g, c.b) > 0.183) {
+          const [r, g, b] = oklchToRgb(clamp(L * 0.66, 0.36, 0.52), Math.min(C, 0.20), hRad);
+          return formatRgb(r, g, b, c.a, c.alphaExpr);
+        }
         return formatRgb(c.r, c.g, c.b, c.a, c.alphaExpr);
       }
 
