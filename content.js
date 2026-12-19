@@ -2903,7 +2903,15 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       const isIconCarrier = tag === "I" || (el.childElementCount === 0 && w <= 42 && h <= 42);
       // After the page has gone quiet (no mutation for 1.5 s) already-audited elements skip
       // the text pass: re-running it on every scroll pass was pure idle CPU.
-      if ((!seen || recheckBg || recentMut) && (hasDirectText(el) || FORM_TAGS.has(tag) || isIconCarrier)) {
+      // A gradient-clipped container whose text lives in a child span never passes
+      // hasDirectText, and the span's own guard cannot flatten the parent's clipped
+      // gradient (measured ~1.1:1): let the container itself in, but only when it is
+      // really a text-clip carrier (clip:text + gradient paint + non-empty text) —
+      // the gradInk branch below still requires a dark gradient stop before it acts.
+      const isGradClipCarrier = !isIconCarrier &&
+        (cs.webkitBackgroundClip === "text" || cs.backgroundClip === "text") &&
+        /gradient\(/i.test(bgImg || "") && (el.textContent || "").trim().length > 0;
+      if ((!seen || recheckBg || recentMut) && (hasDirectText(el) || FORM_TAGS.has(tag) || isIconCarrier || isGradClipCarrier)) {
         const rawFgCol = (cs.webkitTextFillColor && cs.webkitTextFillColor !== cs.color) ? cs.webkitTextFillColor : cs.color;
         // The page actually paints with `-webkit-text-fill-color` (chat widgets, design systems).
         // If its stylesheet is unreachable (opaque/unfetched), the guard's `color` cannot win:
@@ -3023,7 +3031,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           // `padding-box` clip on a card must never be flattened.
           let gradInk = false;
           if (!fbBg && !isIconCarrier && (cs.webkitBackgroundClip === "text" || cs.backgroundClip === "text") &&
-            /gradient\(/i.test(bgImg || "") && hasDirectText(el)) {
+            /gradient\(/i.test(bgImg || "") && (hasDirectText(el) || (el.textContent || "").trim().length > 0)) {
             const stops = (bgImg.match(/rgba?\([^)]+\)|#[0-9a-f]{3,8}\b/gi) || []).map((s) => E.parseColor(s)).filter(Boolean);
             const darkStops = stops.filter((s) => s.a >= 0.3 && E.rgbToOklab(s.r, s.g, s.b)[0] < 0.55);
             if (darkStops.length) gradInk = true;
