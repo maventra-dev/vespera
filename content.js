@@ -1329,8 +1329,19 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         // `-webkit-text-fill-color` INHERITS and beats a child's own `color`. Writing it on every
         // guarded container turned white button labels on saturated red/orange brand bars gray
         // (2.88:1). Stylesheet fills are already rewritten in engine.js, and inline `!important`
-        // fills are escalated per-element in `__inlFg`, so the guard rule only owns `color`.
+        // fills are escalated per-element in `__inlFg`, so the guard rule only owns `color` —
+        // except when the original fill was a dark ink being rescued: a background-clip:text
+        // heading has a transparent fill, so the rescue must ride the fill itself (a stylesheet
+        // `-webkit-text-fill-color:#111` outranks the guard's `color`, and clip:text paints the
+        // gradient through the glyphs, so `color` alone stays invisible at ~1:1).
+        // The rescue ink must also flatten the clipped gradient itself: with an opaque fill the
+        // GLYPH SHAPE is solid, but `background-clip:text` still paints the (dark) gradient
+        // through those glyphs, so background-image:none is emitted too.
         if (nf) d.push(`color:${nf}!important`);
+        if (e.fg === "!#ffffff" || e.fg === "!#141517") {
+          d.push(`-webkit-text-fill-color:${nf}!important`);
+          d.push(`background-image:none!important`);
+        }
       }
       if (e.bd) {
         // `!` prefix = verbatim colour. Used by the dark-caret rescue: a CSS triangle's only
@@ -2126,12 +2137,15 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (!document.body) return [];
     const rootEl = document.documentElement;
     // 6x12 = 72 probes is plenty for a "white band" verdict; 8x24 doubled the GCS cost per pass.
-    const stepX = Math.max(48, Math.ceil(vw / 6)), stepY = Math.max(40, Math.ceil(vh / 12));
+    // A thin white bar (28-56 px topbar/header band) slipped between the 40 px rows and read
+    // as FOUC while the big card below was guarded: rows are half-step offset and capped at
+    // 28 px so no band taller than a text line can hide between two probes.
+    const stepX = Math.max(48, Math.ceil(vw / 6)), stepY = Math.min(40, Math.max(24, Math.ceil(vh / 12)));
     const out = [];
     const seen = new Set();
     // Ancestor walks overlap heavily between neighbouring probes; cache computed styles per pass.
     const csCache = new Map();
-    for (let y = stepY >> 1; y < vh; y += stepY) {
+    for (let y = Math.max(8, stepY >> 1); y < vh; y += stepY) {
       for (let x = stepX >> 1; x < vw; x += stepX) {
         let el = deepElementFromPoint(x, y);
         if (!el || el.nodeType !== 1) continue;
@@ -2896,7 +2910,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         // this flag forces the per-element inline escalation that owns both properties.
         if (rawFgCol && rawFgCol !== cs.color) textFillInk = rawFgCol;
         const fc = E.parseColor(rawFgCol);
-        if (fc && fc.a >= 0.12) {
+        // A gradient-clipped heading has color/fill rgba(0,0,0,0): the a>=0.12 gate below would
+        // skip it forever. Enter the branch with a dark sentinel so the gradient-ink fix runs.
+        const fcEff = (fc && fc.a >= 0.12) ? fc : { r: 20, g: 21, b: 23, a: 1 };
+        if (fcEff) { const fc = fcEff;
           const fL = E.rgbToOklab(fc.r, fc.g, fc.b)[0];
           // Find nearest effective opaque backdrop (self if already opaque and not being darkened, else walk up to 5 ancestors)
           let effAnc = null, effBgStr = "", effL = 0.22, effC = 0;
@@ -2998,10 +3015,28 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               if (bBest.frac > bCur.frac) fbFg = bWhiteWins ? "!#ffffff" : "!#141517";
             }
           }
+          // Gradient-clipped headings paint the `background` gradient through the glyphs with a
+          // transparent fill: `color`/`-webkit-text-fill-color` transforms never reach the ink,
+          // so a dark gradient stays invisible on the dark surface (~1:1) while sibling
+          // paragraphs (normal ink) read fine. The gradient itself is the ink: force pure
+          // white + opaque fill so the glyphs paint solid. Only `text` clip counts — a
+          // `padding-box` clip on a card must never be flattened.
+          let gradInk = false;
+          if (!fbBg && !isIconCarrier && (cs.webkitBackgroundClip === "text" || cs.backgroundClip === "text") &&
+            /gradient\(/i.test(bgImg || "") && hasDirectText(el)) {
+            const stops = (bgImg.match(/rgba?\([^)]+\)|#[0-9a-f]{3,8}\b/gi) || []).map((s) => E.parseColor(s)).filter(Boolean);
+            const darkStops = stops.filter((s) => s.a >= 0.3 && E.rgbToOklab(s.r, s.g, s.b)[0] < 0.55);
+            if (darkStops.length) gradInk = true;
+          }
+          if (gradInk) {
+            // The glyphs ARE the gradient: flatten to solid white ink with opaque fill.
+            fbFg = "!#ffffff";
+            if (!fbBgImg) fbBgImg = bgImg;
+          }
           if (!bgImgHandled && !mediaHandled && fL < 0.55) {
             // Keep crisp dark text if sitting on a preserved bright orange/yellow/lime brand bar!
             const onPhoto = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent") && !isIconCarrier;
-            if (!onPhoto && !onBrightBrand) fbFg = rawFgCol;
+            if (!onPhoto && !onBrightBrand && !gradInk) fbFg = rawFgCol;
           } else if (!bgImgHandled && !mediaHandled && fL >= 0.66 && !fbBg && !isIconCarrier) {
             if (onBrightBrand) {
               // Washed-out white/gray text on bright orange/yellow/cyan bar (e.g. Hacker News #ff6600, Bootstrap warning) -> crisp dark ink!
@@ -3035,6 +3070,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               }
             }
           }
+          if (gradInk) { fbFg = "!#ffffff"; if (!fbBgImg) fbBgImg = bgImg; }
           // Alpha-gradient recovery, decided on composited stops: a translucent veil
           // stop over a bright brand bar reads near-white, so the solid ancestor colour
           // alone picks the wrong ink; and once a dark-ink guard is in place the next
