@@ -1765,6 +1765,48 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     return px;
   }
 
+  // Average-tone pixels of a CSS background raster (the sibling-media sampler above only
+  // sees <img>/<canvas> elements). Position/size are ignored on purpose: this is a tone
+  // verdict (light card vs dark photo), composited over the known solid beneath the image.
+  // Only already-loaded images sample synchronously; tainted/pending ones return null and
+  // the caller keeps the existing behaviour instead of guessing.
+  const cssBgSampleCache = new WeakMap();
+  function sampleCssBgPixels(node, underRgb) {
+    let bgImg = "";
+    try { bgImg = getComputedStyle(node).backgroundImage || ""; } catch { return null; }
+    const u = cssUrlOf(bgImg);
+    if (!u) return null;
+    const abs = E.resolveUrl(u, location.href);
+    if (!abs || !(abs.startsWith("data:") || /^https?:\/\//i.test(abs))) return null;
+    const hit = cssBgSampleCache.get(node);
+    if (hit && hit.url === abs && performance.now() - hit.at < 5000) return hit.px;
+    const img = hit && hit.url === abs ? hit.img : new Image();
+    if (!hit || hit.url !== abs) {
+      // Not loaded yet: the first audit leaves the ink alone, and the load completion
+      // re-queues a pass (same pattern as the remote-compile failure fallback) instead
+      // of sampling a blank image.
+      img.onload = () => { if (engineActive && document.body) scheduleViewportAudit(40, document.body, true); };
+      try { img.src = abs; } catch { return null; }
+    }
+    if (!img.complete || !img.naturalWidth || !img.naturalHeight) {
+      cssBgSampleCache.set(node, { url: abs, img, at: 0, px: null });
+      return null;
+    }
+    const cv = document.createElement("canvas");
+    cv.width = 16; cv.height = 16;
+    const ctx = cv.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.fillStyle = `rgb(${underRgb.r | 0},${underRgb.g | 0},${underRgb.b | 0})`;
+    ctx.fillRect(0, 0, 16, 16);
+    try { ctx.drawImage(img, 0, 0, 16, 16); } catch { return null; }
+    let data;
+    try { data = ctx.getImageData(0, 0, 16, 16).data; } catch { return null; }
+    const px = [];
+    for (let i = 0; i < data.length; i += 4) px.push({ r: data[i], g: data[i + 1], b: data[i + 2] });
+    cssBgSampleCache.set(node, { url: abs, img, at: performance.now(), px });
+    return px;
+  }
+
   function isSwitchKnobOrColorSwatch(el, rect, cs, bgParsed) {
     if (rect.width > 36 || rect.height > 36) return false;
     if (el.childElementCount > 0 || FORM_TAGS.has(el.tagName)) return false;
@@ -2865,16 +2907,38 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               effAnc = el; effBgStr = bgStr; effL = sl; effC = Math.hypot(sa, sb);
             }
           }
+          // First CSS raster backdrop met on the way up (own bg-image, else an ancestor's):
+          // the opaque walk below cannot see it, so light ink survived over a white card
+          // painted with background-image (measured 1.8:1). Only recorded while no opaque
+          // layer closer to the text has decided the backdrop yet.
+          let bgImgNode = null;
+          if (!effAnc && bgImg && bgImg !== "none" && bgImg.includes("url(")) bgImgNode = el;
           if (!effAnc) {
             let anc = el.parentElement;
-            for (let hop = 0; hop < 12 && anc && anc.nodeType === 1; hop++, anc = anc.parentElement) {
-              const ab = getComputedStyle(anc).backgroundColor;
+            for (let hop = 0; hop < 12 && anc && anc.nodeType === 1; hop++) {
+              const acs = getComputedStyle(anc);
+              if (!bgImgNode) {
+                const abi = acs.backgroundImage;
+                if (abi && abi !== "none" && abi.includes("url(")) {
+                  const abc = E.parseColor(acs.backgroundColor);
+                  if (!abc || abc.a < 0.45) bgImgNode = anc;
+                }
+              }
+              const ab = acs.backgroundColor;
               const ac = E.parseColor(ab);
               if (ac && ac.a >= 0.45) {
                 const [al, aa, ab2] = E.rgbToOklab(ac.r, ac.g, ac.b);
                 effAnc = anc; effBgStr = ab; effL = al; effC = Math.hypot(aa, ab2);
                 break;
               }
+              // parentElement stops at a shadow root: cross to the host so a card painted
+              // outside the shadow tree is still found instead of assuming a dark backdrop.
+              let next = anc.parentElement;
+              if (!next) {
+                const rn = anc.getRootNode && anc.getRootNode();
+                next = rn && rn.host ? rn.host : null;
+              }
+              anc = next;
             }
           }
           const onBrightBrand = effC >= 0.08 && effL >= 0.59;
@@ -2915,11 +2979,30 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               }
             }
           }
-          if (!mediaHandled && fL < 0.55) {
+          // CSS background-raster backdrop (ancestor painted with background-image): same
+          // blind spot as the sibling-media case - the solid walk skips image layers, so
+          // lifted ink survived over a white raster card (measured 1.8:1). Sample the
+          // raster tone over the solid beneath it; re-pick ink only on a proven clash.
+          let bgImgHandled = false;
+          if (rect && !mediaHandled && !fbBg && !isIconCarrier && bgImgNode && (hasDirectText(el) || FORM_TAGS.has(tag))) {
+            const underRgb = bgParsed || { r: tokens.baseR, g: tokens.baseG, b: tokens.baseB, a: 1 };
+            const bpx = sampleCssBgPixels(bgImgNode, underRgb);
+            if (bpx && bpx.length >= 16) {
+              bgImgHandled = true;
+              const bThr = (parseFloat(cs.fontSize) || 16) >= 24 || ((parseFloat(cs.fontSize) || 16) >= 18.66 && (parseInt(cs.fontWeight) || 400) >= 700) ? 3.0 : 4.5;
+              const bCur = inkStatsOnPixels(bpx, fc, bThr);
+              const bDark = inkStatsOnPixels(bpx, { r: 20, g: 21, b: 23, a: 1 }, bThr);
+              const bWhite = inkStatsOnPixels(bpx, { r: 255, g: 255, b: 255, a: 1 }, bThr);
+              const bWhiteWins = bWhite.frac > bDark.frac || (bWhite.frac === bDark.frac && bWhite.mean > bDark.mean);
+              const bBest = bWhiteWins ? bWhite : bDark;
+              if (bBest.frac > bCur.frac) fbFg = bWhiteWins ? "!#ffffff" : "!#141517";
+            }
+          }
+          if (!bgImgHandled && !mediaHandled && fL < 0.55) {
             // Keep crisp dark text if sitting on a preserved bright orange/yellow/lime brand bar!
             const onPhoto = bgImg && bgImg !== "none" && bgImg.includes("url(") && !fbBg && (bgStr === "rgba(0, 0, 0, 0)" || bgStr === "transparent") && !isIconCarrier;
             if (!onPhoto && !onBrightBrand) fbFg = rawFgCol;
-          } else if (!mediaHandled && fL >= 0.66 && !fbBg && !isIconCarrier) {
+          } else if (!bgImgHandled && !mediaHandled && fL >= 0.66 && !fbBg && !isIconCarrier) {
             if (onBrightBrand) {
               // Washed-out white/gray text on bright orange/yellow/cyan bar (e.g. Hacker News #ff6600, Bootstrap warning) -> crisp dark ink!
               if ((fL - effL) < 0.26 || darkInkOk) fbFg = "!#141517";
@@ -2937,6 +3020,19 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               // pick whichever ink actually measures AA instead of trusting a light/dark guess.
               if (darkInkOk) fbFg = "!#141517";
               else if (contrastRatio(255, 255, 255, bgParsed.r, bgParsed.g, bgParsed.b) >= 4.5) fbFg = "!#ffffff";
+            } else if (effAnc && bgParsed && bgParsed.a >= 0.85 &&
+              contrastRatio(fc.r, fc.g, fc.b, bgParsed.r, bgParsed.g, bgParsed.b) <
+                ((parseFloat(cs.fontSize) || 16) >= 24 || ((parseFloat(cs.fontSize) || 16) >= 18.66 && (parseInt(cs.fontWeight) || 400) >= 700) ? 3.0 : 4.5)) {
+              // Measured clash the L/C heuristics above miss (tinted card in the chroma gap,
+              // mid-tone backdrop, or the text element's OWN light plate): darken the matching
+              // backdrop instead of leaving lifted ink on it. Own plate -> fbBg guard below.
+              if (effAnc === el) {
+                fbBg = effBgStr;
+              } else {
+                const ancRole2 = (effAnc === document.body || effAnc.id === "app" || effAnc.id === "__next" || effAnc.id === "__nuxt" || effAnc.id === "root") ? "bg-canvas" : "bg";
+                const aid2 = internGuard(effBgStr, ancRole2, "", "", "", false);
+                if (aid2) writes.push(effAnc, "data-v-fb", aid2);
+              }
             }
           }
           // Alpha-gradient recovery, decided on composited stops: a translucent veil
@@ -2948,7 +3044,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           // skipped. Current ink passing every stop is kept (and preserved verbatim
           // through a same-pass bg guard rewrite); otherwise the ink passing the most
           // stops wins, then mean ratio, then dark deterministically.
-          if (!fbBg && !mediaHandled) {
+          if (!fbBg && !mediaHandled && !bgImgHandled) {
             let gradStops = null, gradNodeBg = null, belowSolid = null;
             for (let gn = el, hop = 0; hop < 12 && gn && gn.nodeType === 1; hop++, gn = gn.parentElement) {
               const gcs = gn === el ? cs : getComputedStyle(gn);
