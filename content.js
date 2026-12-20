@@ -201,6 +201,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let colorUsedVars = new Set();
   let lastSheetCount = 0;
   let lastSyncKey = null;
+  // A remote compile reply changes the compiled sheet; the next sync pass must apply it even
+  // though header vars/sheet count look identical (sheetsUnchanged would skip it otherwise).
+  let remoteDirty = false;
 
   // Shadow DOM tracking via WeakRef (0 detached DOM retention!)
   const seenShadows = new WeakSet();
@@ -782,6 +785,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           return;
         }
         const hadCss = Boolean(rec.css);
+        const prevCss = rec.css;
         rec.rootVars = res.rootVars || {};
         rec.scopedVars = res.scopedVars || {};
         rec.varRoles = res.varRoles || {};
@@ -795,11 +799,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         rec.inflightHash = "";
         setSheetText(rec.outSheet, rec.mediaWrap ? `@media ${rec.mediaWrap}{${rec.css}}` : rec.css);
         if (engineActive) {
-          if (rec.css && !hadCss) {
+          if (rec.css !== prevCss) {
             // The guard rules are still live and already carry the current palette, so the
-            // marks must stay: stripping them here left every guarded surface (Hepsiburada's
-            // full-page <main>) white until the re-audit walked back over it ~400 ms later.
-            auditedEls = new WeakSet();
+            // marks stay for the 25 ms until the re-audit walks back over and restores/extends
+            // them. The fresh compiled CSS repaints surfaces the last audit already marked as
+            // done (late cross-origin sheet on a static page -> no DOM mutation follows), so
+            // queue the audit here instead of trusting the next mutation to arrive.
+            if (rec.css || !hadCss) auditedEls = new WeakSet();
+            remoteDirty = true;
+            scheduleSheetSync(0);
+            if (document.body) scheduleViewportAudit(25, document.body, false);
           }
           registerCssSvgUrls(rec.svgUrls);
           scheduleSheetSync();
@@ -871,6 +880,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // a set that was already transformed. Those no-op passes still cost a full merge + var-hash
   // walk (7-10 ms on GitHub, ~25 ms per load) and re-trigger the viewport audit for nothing.
   function sheetsUnchanged() {
+    if (remoteDirty) return false;
     if (!document.documentElement) return false;
     const ds = document.styleSheets;
     if (!ds || ds.length !== lastSheetCount) return false;
@@ -879,7 +889,15 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (s.disabled || s.__vsp || isEarlyBaseSheet(s)) continue;
       const owner = s.ownerNode;
       if (owner && owner.hasAttribute && owner.hasAttribute("data-vsp-fb")) continue;
-      if (opaqueSheets.has(s)) continue;
+      if (opaqueSheets.has(s)) {
+        // hasCssInJsChanges marks a sheet opaque BEFORE calling us on its first failure, so
+        // "already opaque" here can mean "never compiled yet". A cross-origin sheet that was
+        // still loading at DOMContentLoaded (empty cssRules, cached as a local sheet) only
+        // becomes opaque when it lands; skipping the pass here stranded it forever.
+        const href = s.href || "";
+        if (/^https?:\/\//i.test(href) && !remoteSheets.has(href)) return false;
+        continue;
+      }
       const prev = localSheetState.get(s);
       let len;
       // A cross-origin sheet's cssRules throw: cache it opaque (as hasCssInJsChanges does) and
@@ -1091,6 +1109,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     orderedSheets.push(guardSheet);
 
     applyAdoptedList(document, orderedSheets);
+    remoteDirty = false;
 
     // Refresh any open ShadowRoots
     if (shadowRefs.length > 0) {
@@ -1255,6 +1274,28 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       guardDirty = true;
     }
     return entry.id;
+  }
+
+  // A data-v-fb guard only counts as "background handled" when its entry actually carries a
+  // background. Border/fg/shadow-only guards (the common first-pass outcome) left the white
+  // surface itself unguarded, yet every safety net treated the mere attribute as done and
+  // never re-checked -> permanent white plate.
+  function hasBgGuard(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (bgGuardedEls.has(el)) return true;
+    const g = guardById.get(el.getAttribute("data-v-fb") || "");
+    return Boolean(g && (g.bg || g.bgImg || g.bgRaw));
+  }
+
+  // Intern a background guard for an element without dropping the fg/border/shadow parts of
+  // the guard it already carries: replacing data-v-fb wholesale resurrected the page's light
+  // border / dark ink the moment the new background guard landed.
+  function mergedBgGuardId(el, bg, role, bgImg = "") {
+    const own = guardById.get((el && el.getAttribute("data-v-fb")) || "");
+    return internGuard(bg || (own && own.bg) || "", role || (own && own.role) || "bg",
+      bgImg || (own && own.bgImg) || "", own ? own.fg || "" : "", own ? own.bd || "" : "", false,
+      own ? own.shadow || "" : "", own ? own.fill || "" : "", own ? own.bdMask || 15 : 15,
+      own ? own.bgRaw || "" : "");
   }
 
   // Rewrites a page SVG icon into the current fg palette (off-thread via background.js, shared cache)
@@ -2075,7 +2116,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (!b || !engineActive) return;
     const minArea = surfaceMinArea();
     const add = (el) => {
-      if (!el || el === b || el.hasAttribute("data-v-fb")) return;
+      if (!el || el === b || hasBgGuard(el)) return;
       let r;
       try { r = el.getBoundingClientRect(); } catch { return; }
       if (r.width * r.height >= minArea) surfaceEls.add(el);
@@ -2114,6 +2155,54 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
     return el;
   }
+  // Full hit-test stack at the point (topmost first), descending into open shadow roots.
+  // A transparent hit-testable layer (overlay slot, event shield) takes the top of the stack
+  // while the plate that actually paints the pixels is the next entry; walking the whole stack
+  // instead of only the first element also keeps media (img/canvas) from masking the card
+  // behind it at that probe. pointer-events:none layers never enter this stack at all.
+  function deepElementsFromPoint(x, y) {
+    let list = null;
+    try { list = document.elementsFromPoint(x, y); } catch { list = null; }
+    const out = [];
+    const added = new Set();
+    const pushOne = (el, depth) => {
+      if (!el || el.nodeType !== 1 || out.length >= 48) return;
+      if (depth < 4 && el.shadowRoot && !added.has(el)) {
+        let inner = null;
+        try { inner = el.shadowRoot.elementsFromPoint(x, y); } catch { inner = null; }
+        if (inner && inner.length) {
+          for (let i = 0; i < inner.length && i < 24; i++) pushOne(inner[i], depth + 1);
+        }
+      }
+      if (!added.has(el)) { added.add(el); out.push(el); }
+    };
+    if (!list || !list.length) {
+      const one = deepElementFromPoint(x, y);
+      if (one && one.nodeType === 1) out.push(one);
+      return out;
+    }
+    for (let i = 0; i < list.length && out.length < 48; i++) pushOne(list[i], 0);
+    return out;
+  }
+  // pointer-events:none layers paint on top but hit testing skips them, so neither
+  // elementFromPoint nor elementsFromPoint ever reports a pe:none white panel. The audit
+  // registers visible painted ones here; the sampler tests their boxes against the probe grid.
+  // Largest boxes win the 64 slots: icons inherit pe:none and must not crowd out a full screen
+  // panel that was registered later in the walk.
+  const peNoneEls = new Map();
+  function registerPeNone(el, area) {
+    if (!el || !el.isConnected || peNoneEls.has(el)) return;
+    if (peNoneEls.size >= 64) {
+      let smallestEl = null, smallestArea = Infinity;
+      for (const [x, a] of peNoneEls) {
+        if (!x.isConnected) { peNoneEls.delete(x); continue; }
+        if (a < smallestArea) { smallestArea = a; smallestEl = x; }
+      }
+      if (peNoneEls.size >= 64 && (!smallestEl || !(area > smallestArea))) return;
+      if (smallestEl) peNoneEls.delete(smallestEl);
+    }
+    peNoneEls.set(el, area || 0);
+  }
   function parentAcrossShadow(el) {
     if (el.parentElement) return el.parentElement;
     let rn = null;
@@ -2143,28 +2232,71 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     const stepX = Math.max(48, Math.ceil(vw / 6)), stepY = Math.min(40, Math.max(24, Math.ceil(vh / 12)));
     const out = [];
     const seen = new Set();
-    // Ancestor walks overlap heavily between neighbouring probes; cache computed styles per pass.
+    // Layers overlap heavily between neighbouring probes; cache computed styles per pass.
     const csCache = new Map();
+    const getCs = (node) => {
+      let cs = csCache.get(node);
+      if (cs === undefined) {
+        try { cs = getComputedStyle(node); } catch { cs = null; }
+        if (csCache.size < 768) csCache.set(node, cs);
+      }
+      return cs;
+    };
+    // Snapshot registered pe:none layers once per pass. They never show up in hit testing,
+    // so each probe tests the cached boxes instead of calling getBoundingClientRect per probe.
+    let peRects = null;
+    const peBoxes = () => {
+      if (peRects) return peRects;
+      peRects = [];
+      if (peNoneEls.size === 0) return peRects;
+      for (const el of peNoneEls.keys()) {
+        if (!el.isConnected) { peNoneEls.delete(el); continue; }
+        const pcs = getCs(el);
+        if (!pcs || pcs.pointerEvents !== "none" || pcs.display === "none" || pcs.visibility === "hidden") {
+          peNoneEls.delete(el);
+          continue;
+        }
+        let r;
+        try { r = el.getBoundingClientRect(); } catch { continue; }
+        if (r.width < 2 || r.height < 2) continue;
+        peRects.push({ el, left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+      }
+      return peRects;
+    };
     for (let y = Math.max(8, stepY >> 1); y < vh; y += stepY) {
       for (let x = stepX >> 1; x < vw; x += stepX) {
-        let el = deepElementFromPoint(x, y);
-        if (!el || el.nodeType !== 1) continue;
+        // Hit testing returns only the topmost chain: a transparent hit-testable overlay
+        // takes the first slot while the plate that paints the pixels sits beneath it.
+        // Walk the whole stack (plus registered pe:none layers) topmost-first, so the first
+        // opaque backdrop found is the one actually painting at this point.
+        const cands = [];
+        const boxes = peBoxes();
+        for (let i = 0; i < boxes.length; i++) {
+          const b = boxes[i];
+          if (x >= b.left && x < b.right && y >= b.top && y < b.bottom) cands.push(b.el);
+        }
+        const stack = deepElementsFromPoint(x, y);
+        for (let i = 0; i < stack.length; i++) cands.push(stack[i]);
+        if (cands.length === 0) continue;
         let inkL = -1, plate = null, plateBg = "", plateImg = "", plateRole = "bg";
-        for (let d = 0; d < 16 && el && el.nodeType === 1; d++, el = parentAcrossShadow(el)) {
+        let decided = false;
+        for (let ci = 0; ci < cands.length && !decided; ci++) {
+          const el = cands[ci];
+          if (!el || el.nodeType !== 1) continue;
           const tag = el.tagName;
-          if (MEDIA_TAGS.has(tag) || el instanceof SVGElement) break; // media: never a plate
-          let cs = csCache.get(el);
-          if (!cs) {
-            try { cs = getComputedStyle(el); } catch { break; }
-            if (csCache.size < 512) csCache.set(el, cs);
-          }
+          if (MEDIA_TAGS.has(tag) || el instanceof SVGElement) continue; // media: never a plate; keep descending
+          const cs = getCs(el);
+          if (!cs || cs.display === "none" || cs.visibility === "hidden") continue;
           if (el === rootEl) {
             // The root paints the canvas; guard `body` (a real descendant) for it.
             const hc = E.parseColor(cs.backgroundColor);
-            if (hc && hc.a >= 0.16 && E.rgbToOklab(hc.r, hc.g, hc.b)[0] >= 0.62) {
-              plate = document.body || el; plateBg = cs.backgroundColor; plateRole = "bg-canvas";
+            if (hc && hc.a >= 0.16) {
+              if (E.rgbToOklab(hc.r, hc.g, hc.b)[0] >= 0.62) {
+                plate = document.body || el; plateBg = cs.backgroundColor; plateRole = "bg-canvas";
+              }
+              decided = true;
             }
-            break;
+            continue;
           }
           if (inkL < 0 && el !== document.body && hasDirectText(el)) {
             const ic = E.parseColor(cs.color);
@@ -2180,14 +2312,31 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               plate = el; plateBg = cs.backgroundColor; plateImg = grad ? bgi : "";
               plateRole = isBody ? "bg-canvas" : "bg";
             }
-            break; // first opaque backdrop is the one that paints
-          }
-          if (grad && bgi && bgi !== "none") {
+            decided = true; // first opaque backdrop is the one that paints
+          } else if (grad && bgi && bgi !== "none") {
             plate = el; plateBg = ""; plateImg = bgi; plateRole = isBody ? "bg-canvas" : "bg";
-            break;
+            decided = true;
           }
         }
-        if (!plate || seen.has(plate) || plate.hasAttribute("data-v-fb")) continue;
+        if (!decided && !plate) {
+          // A zero-height body (absolute-positioned app shell) is missing from
+          // elementsFromPoint even though its background paints the canvas.
+          const owners = [document.body, rootEl];
+          for (let oi = 0; oi < owners.length; oi++) {
+            const owner = owners[oi];
+            if (!owner) continue;
+            const cs = getCs(owner);
+            if (!cs || cs.display === "none" || cs.visibility === "hidden") continue;
+            const hc = E.parseColor(cs.backgroundColor);
+            if (hc && hc.a >= 0.16) {
+              if (E.rgbToOklab(hc.r, hc.g, hc.b)[0] >= 0.62) {
+                plate = document.body || owner; plateBg = cs.backgroundColor; plateRole = "bg-canvas";
+              }
+              break;
+            }
+          }
+        }
+        if (!plate || seen.has(plate) || hasBgGuard(plate)) continue;
         seen.add(plate);
         let area;
         if (plate === document.body || plate === rootEl) area = vw * vh;
@@ -2222,7 +2371,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (mode === "ink" && !(h.inkL >= 0.5)) continue;
       if (mode === "safe" && !(h.inkL >= 0.5) && h.area < vpArea * 0.04 && !bigTotal) continue;
       if (h.bg) { const c = E.parseColor(h.bg); if (!c || c.a < 0.16) continue; }
-      const gid = internGuard(h.bg || "", h.role || "bg", h.bgImg || "", "", "", false);
+      const gid = mergedBgGuardId(h.el, h.bg || "", h.role || "bg", h.bgImg || "");
       if (!gid) continue;
       writes.push(h.el, "data-v-fb", gid);
       bgGuardedEls.add(h.el);
@@ -2499,7 +2648,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (!engineActive || surfaceEls.size === 0) return;
     const writes = [];
     for (const el of surfaceEls) {
-      if (!el.isConnected || el.hasAttribute("data-v-fb")) { surfaceEls.delete(el); continue; }
+      if (!el.isConnected || hasBgGuard(el)) { surfaceEls.delete(el); continue; }
       let r, cs;
       try { r = el.getBoundingClientRect(); cs = getComputedStyle(el); } catch { surfaceEls.delete(el); continue; }
       if (r.width * r.height < 12000) { surfaceEls.delete(el); continue; }
@@ -2510,7 +2659,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       const [bL, ba, bb] = E.rgbToOklab(bc.r, bc.g, bc.b);
       const bC = Math.hypot(ba, bb);
       if (bL < 0.62 || (bL < 0.72 && bC >= 0.115)) { surfaceEls.delete(el); continue; }
-      const gid = internGuard(bgStr, "bg", "", "", "", false);
+      const gid = mergedBgGuardId(el, bgStr, "bg");
       if (gid) { writes.push(el, "data-v-fb", gid); bgGuardedEls.add(el); }
     }
     if (guardDirty) flushGuardSheets();
@@ -2591,7 +2740,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
       // Big or top-level unguarded surfaces are the ones that flash white when a stylesheet
       // lands late. Depth-bounded so the watch stays a few dozen nodes, not every card.
-      if (rect && surfaceEls.size < 120 && !el.hasAttribute("data-v-fb") && rect.height >= 24) {
+      if (rect && surfaceEls.size < 120 && !hasBgGuard(el) && rect.height >= 24) {
         let depth = 0, p = el.parentElement;
         while (p && p !== document.body && depth < 5) { depth++; p = p.parentElement; }
         if (depth <= 3 || rect.width * rect.height >= surfaceMinArea()) {
@@ -2615,7 +2764,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       // guard, re-check the handful of large surfaces instead of trusting the one-shot mark.
       let recheckBg = false;
       if (seen && !textish) {
-        if (el.hasAttribute("data-v-fb") || !rect) continue;
+        if (hasBgGuard(el) || !rect) continue;
         if (rect.width * rect.height < 12000) continue;
         recheckBg = true;
       }
@@ -2641,6 +2790,14 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       checked++;
       const w = rect ? rect.width : (window.innerWidth || 1280);
       const h = rect ? rect.height : vh;
+
+      // Painted pe:none layers are invisible to elementFromPoint; remember visible ones so
+      // the light-patch sampler can test their boxes at each probe. Registration cannot
+      // require a current paint: a class flip can paint a previously transparent layer light
+      // with no stylesheet change (and no audit) to re-register it.
+      if (cs.pointerEvents === "none" && !isRootContainer && rect && w * h >= 400) {
+        registerPeNone(el, w * h);
+      }
 
       // 1. Runtime CSS mask-image dark icons (Iconify / UnoCSS / Nuxt)
       const hasMask = (cs.webkitMaskImage && cs.webkitMaskImage !== "none") || (cs.maskImage && cs.maskImage !== "none");
@@ -3051,7 +3208,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               if ((fL - effL) < 0.26 || darkInkOk) fbFg = "!#141517";
             } else if (effAnc && effAnc !== el && effC < 0.055 && effL >= 0.64) {
               const ancRole = (effAnc === document.body || effAnc.id === "app" || effAnc.id === "__next" || effAnc.id === "__nuxt" || effAnc.id === "root") ? "bg-canvas" : "bg";
-              const aid = internGuard(effBgStr, ancRole, "", "", "", false);
+              const aid = mergedBgGuardId(effAnc, effBgStr, ancRole);
               if (aid) writes.push(effAnc, "data-v-fb", aid);
             } else if (effAnc && effAnc !== el && effC >= 0.08 && effL < 0.58 && (fL - effL) < 0.34) {
               // Tinted light ink on a saturated mid-dark brand surface (salmon "IDIOM" label on a red card:
@@ -3073,7 +3230,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
                 fbBg = effBgStr;
               } else {
                 const ancRole2 = (effAnc === document.body || effAnc.id === "app" || effAnc.id === "__next" || effAnc.id === "__nuxt" || effAnc.id === "root") ? "bg-canvas" : "bg";
-                const aid2 = internGuard(effBgStr, ancRole2, "", "", "", false);
+                const aid2 = mergedBgGuardId(effAnc, effBgStr, ancRole2);
                 if (aid2) writes.push(effAnc, "data-v-fb", aid2);
               }
             }
@@ -3123,7 +3280,21 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       }
 
       if (fbBg || fbBgImg || fbFg || fbBd || fbShadow) {
-        const rRole = (isRootContainer || el.id === "app" || el.id === "__next" || el.id === "__nuxt" || el.id === "root") ? "bg-canvas" : "bg";
+        // Preserve the components of the guard this element already carries: on a re-audit
+        // the computed style shows OUR guard output (background already dark, ink already
+        // lifted), so the branches above derive nothing for those components and the fresh
+        // intern would silently drop them — the background guard vanished, the plate went
+        // white again, and no later pass ever restored it. Merge, never replace.
+        const ownG = guardById.get(el.getAttribute("data-v-fb") || "");
+        const freshBg = fbBg;
+        if (ownG) {
+          if (!fbBg && ownG.bg) fbBg = ownG.bg;
+          if (!fbBgImg && ownG.bgImg) fbBgImg = ownG.bgImg;
+          if (!fbFg && ownG.fg) fbFg = ownG.fg;
+          if (!fbBd && ownG.bd) { fbBd = ownG.bd; if (!fbBdMask) fbBdMask = ownG.bdMask || 15; }
+          if (!fbShadow && ownG.shadow) fbShadow = ownG.shadow;
+        }
+        const rRole = (!freshBg && ownG && ownG.bg) ? (ownG.role || "bg") : (isRootContainer || el.id === "app" || el.id === "__next" || el.id === "__nuxt" || el.id === "root") ? "bg-canvas" : "bg";
         // Inline `style="... !important"` and `@layer { ... !important }` beat unlayered stylesheet `!important` -> escalate directly & restore cleanly on toggle-off.
         // Never escalate merely because the guard id is unchanged: inherited `-webkit-text-fill-color`
         // on a container overrides a child's own white `color` (red login pill: 2.88:1).
@@ -3422,8 +3593,31 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     return n.tagName === "LINK" && (n.getAttribute("rel") || "").toLowerCase().includes("stylesheet");
   }
 
+  // A <link rel=stylesheet> that was already in the parsed HTML and only finishes loading
+  // after DOMContentLoaded (slow cross-origin CSS) fires no mutation the observer can see.
+  // Listening on its load event is the difference between re-compiling at ~150 ms and waiting
+  // for the 3.2 s timer. The same handler serves links added dynamically later.
+  function watchLinkLoad(link) {
+    if (!link || link.__vspLoadWatched) return;
+    link.__vspLoadWatched = 1;
+    link.addEventListener("load", () => {
+      if (!engineActive) return;
+      // The sheet's text just changed behind our back (was empty when it was first read as a
+      // local sheet): drop the one-shot marks and make the pass happen now instead of skipping
+      // it on the cached state. Audits only run after an actual stylesheet pass.
+      auditedEls = new WeakSet();
+      scheduleSheetSync(30);
+      // The sync pass re-schedules its own audit 25 ms after applying; this covers the case
+      // where the pass is skipped as unchanged (page sheet re-laid out without new rules).
+      if (document.body) scheduleViewportAudit(60, document.body, false);
+      kickLightWatch();
+    }, { once: true });
+  }
+
   function startObserver() {
     if (mutObserver || !document.documentElement) return;
+    const links = document.querySelectorAll('link[rel~="stylesheet" i]');
+    for (let i = 0; i < links.length; i++) watchLinkLoad(links[i]);
     const flushMut = () => {
       mutFlushTimer = 0;
       if (!engineActive) { pendingInlineEls.clear(); pendingSubtrees.clear(); return; }
@@ -3500,15 +3694,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
             if (n.nodeType !== 1 || (n.hasAttribute && n.hasAttribute("data-vsp-fb"))) continue;
             if (isSheetNode(n) || n.tagName === "LINK") {
               if (isSheetNode(n)) needSync = true;
-              if (n.tagName === "LINK") {
-                n.addEventListener("load", () => {
-                  if (engineActive) {
-                    auditedEls = new WeakSet();
-                    scheduleSheetSync();
-                    kickLightWatch();
-                  }
-                }, { once: true });
-              }
+              if (n.tagName === "LINK") watchLinkLoad(n);
             } else {
               addedEl = true;
               if (n.shadowRoot) registerShadow(n.shadowRoot);
@@ -3526,11 +3712,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           if (a === "rel" || a === "media" || a === "disabled" || a === "href") {
             if (t.tagName === "LINK" || t.tagName === "STYLE") {
               needSync = true;
-              if (t.tagName === "LINK") {
-                t.addEventListener("load", () => {
-                  if (engineActive) { auditedEls = new WeakSet(); scheduleSheetSync(); kickLightWatch(); }
-                }, { once: true });
-              }
+              if (t.tagName === "LINK") watchLinkLoad(t);
               setTimeout(() => { if (engineActive) scheduleSheetSync(); }, 110);
             }
           } else if (a === "src") {
@@ -3859,6 +4041,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     pendingInlineEls.clear();
     pendingSubtrees.clear();
     pendingVisibleEls.clear();
+    peNoneEls.clear();
+    remoteDirty = false;
     if (mutObserver) { mutObserver.disconnect(); mutObserver = null; }
     auditedEls = new WeakSet();
     // The adopted sheets are about to be detached, so every "nothing changed since the last

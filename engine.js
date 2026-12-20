@@ -1386,8 +1386,58 @@
     return null;
   }
 
+  // Split one var(...) starting at `start`; returns {name, fallback, end} or null.
+  function scanVarCall(s, start) {
+    let d = 1, comma = -1, j = start + 4;
+    while (j < s.length && d > 0) {
+      const ch = s.charCodeAt(j);
+      if (ch === 40) d++;
+      else if (ch === 41) d--;
+      else if (ch === 44 && d === 1 && comma === -1) comma = j;
+      j++;
+    }
+    if (d !== 0) return null;
+    return {
+      name: s.slice(start + 4, comma !== -1 ? comma : j - 1).trim(),
+      fallback: comma !== -1 ? s.slice(comma + 1, j - 1).trim() : "",
+      end: j
+    };
+  }
+
   function resolveVars(raw, varMap, localVars, depth = 0) {
     if (!raw || depth > 7 || !raw.includes("var(")) return raw;
+    // LightningCSS/csstools light-dark toggle: two ADJACENT var()s of one stem
+    // (var(--x-light, L)var(--x-dark, D)) where the page blanks one side per scheme
+    // (empty value, or `initial` = guaranteed-invalid). Neither side is ever in varMap
+    // (empty/reset definitions are not collected), so the generic loop below substituted
+    // BOTH fallbacks and produced "#fff#292929" - unparseable, and the declaration was
+    // dropped from the rewritten sheet, leaving the page's white original in charge.
+    // Vespera themes dark: take the -dark side (or the only side actually defined).
+    {
+      const t = raw.trim();
+      if (t.startsWith("var(")) {
+        const c1 = scanVarCall(t, 0);
+        if (c1 && t.startsWith("var(", c1.end)) {
+          const c2 = scanVarCall(t, c1.end);
+          if (c2 && c2.end === t.length) {
+            const stem = (n) => n.replace(/-{1,2}(?:light|dark)$/i, "").toLowerCase();
+            const s1 = /(?:light|dark)$/i.test(c1.name) ? stem(c1.name) : null;
+            const s2 = /(?:light|dark)$/i.test(c2.name) ? stem(c2.name) : null;
+            if (s1 !== null && s1 === s2 && /light$/i.test(c1.name) !== /light$/i.test(c2.name)) {
+              const lookup = (n) => (localVars && localVars[n] !== undefined) ? localVars[n] : (varMap && varMap[n] !== undefined ? varMap[n] : undefined);
+              const v1 = lookup(c1.name), v2 = lookup(c2.name);
+              const d1 = v1 !== undefined && v1 !== "", d2 = v2 !== undefined && v2 !== "";
+              if (!d1 && !d2) {
+                const fb = /dark$/i.test(c1.name) ? c1.fallback : c2.fallback;
+                return resolveVars(fb, varMap, localVars, depth + 1);
+              }
+              if (d1 && !d2) return resolveVars(v1, varMap, localVars, depth + 1);
+              if (d2 && !d1) return resolveVars(v2, varMap, localVars, depth + 1);
+            }
+          }
+        }
+      }
+    }
     let out = "";
     let i = 0;
     while (i < raw.length) {
