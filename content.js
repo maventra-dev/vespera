@@ -3904,6 +3904,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
     mutObserver = new MutationObserver((list) => {
       if (!engineActive) return;
+      // A document.write-rewritten frame lost its <html> element (and our mode attrs with
+      // it): put them back before anything else reads them, and force a sheet sync below
+      // via the normal added-node path (the written <style> is inside the new <html>).
+      assertRootModeAttrs();
       // lastMutAt tracks FOREIGN page mutations only: our own guard writes (inline
       // style escalations on data-v-inl/data-v-fbl elements) used to keep it fresh
       // forever, so the audit's quiet-page skips never engaged and every pass
@@ -4040,7 +4044,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (curtainDropped && engineActive && list.length > 0) kickLightWatch();
     });
 
-    mutObserver.observe(document.documentElement, {
+    // Observe the Document node, not documentElement: a page that rewrites its own frame
+    // via document.open/write/close replaces the <html> element wholesale, and an observer
+    // rooted on the old element never fires again (written inline styles then stay light
+    // forever). The Document object itself survives the rewrite.
+    mutObserver.observe(document, {
       childList: true,
       subtree: true,
       attributes: true,
@@ -4352,6 +4360,42 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     for (const v of ["--vsp-base", "--vsp-well", "--vsp-elev", "--vsp-bd", "--vsp-fg", "--vsp-muted"]) {
       r.style.removeProperty(v);
     }
+  }
+
+  // Re-asserts the mode attributes + palette custom properties on <html>. A sandboxed
+  // iframe whose owner page rewrites it via document.open/write/close (Gmail-style message
+  // rendering) gets a brand-new <html> element: every data-vsp* attribute and inline custom
+  // property is gone, so the attr-scoped core/guard sheets stop matching and the observer
+  // (rooted on the old element) goes deaf. One attribute comparison per mutation batch is
+  // the whole cost; a mismatch rewrites the same values applySettings wrote.
+  function assertRootModeAttrs() {
+    if (!engineActive) return false;
+    const r = document.documentElement;
+    if (!r) return false;
+    const mode = effective.mode || tokens.mode || "smart";
+    const dim = effective.dimImages === true ? "1" : "0";
+    const media = effective.protectMedia ? "1" : "0";
+    const canvas = effective.protectCanvas ? "1" : "0";
+    if (r.getAttribute("data-vsp") === mode &&
+        r.getAttribute("data-vsp-dim") === dim &&
+        r.getAttribute("data-vsp-media") === media &&
+        r.getAttribute("data-vsp-canvas") === canvas &&
+        (!effective.crispFonts || r.getAttribute("data-vsp-crisp") === "1")) {
+      return false;
+    }
+    r.style.setProperty("--vsp-base", tokens.surfaceBase);
+    r.style.setProperty("--vsp-well", tokens.surfaceWell);
+    r.style.setProperty("--vsp-elev", tokens.surfaceElevated);
+    r.style.setProperty("--vsp-bd", tokens.border);
+    r.style.setProperty("--vsp-fg", tokens.fgPrimary);
+    r.style.setProperty("--vsp-muted", tokens.fgMuted);
+    r.setAttribute("data-vsp-dim", dim);
+    r.setAttribute("data-vsp-media", media);
+    r.setAttribute("data-vsp-canvas", canvas);
+    if (effective.crispFonts) r.setAttribute("data-vsp-crisp", "1");
+    else r.removeAttribute("data-vsp-crisp");
+    r.setAttribute("data-vsp", mode);
+    return true;
   }
 
   function applySettings(settings) {
