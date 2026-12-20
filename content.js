@@ -59,6 +59,7 @@
   const FORM_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "BUTTON", "TD", "TH"]);
   const INLINE_HINT_RE = /color|background|border|shadow|fill|stroke|opacity/i;
 
+
   // ---------- Core Base Stylesheet (Zero `filter:` on <html> in smart/oled -> 100% ClearType!) ----------
 
   const CORE_CSS = `
@@ -201,6 +202,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let colorUsedVars = new Set();
   let lastSheetCount = 0;
   let lastSyncKey = null;
+  let sheetVersion = 0; // bumped per applied sync; cheap validity sig for read caches
   // A remote compile reply changes the compiled sheet; the next sync pass must apply it even
   // though header vars/sheet count look identical (sheetsUnchanged would skip it otherwise).
   let remoteDirty = false;
@@ -754,6 +756,25 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     return h.toString(36);
   }
 
+  // Background compiles in flight. While any are pending, the audit/sampler must not
+  // write background guards: they read the page's pre-compile computed colors, and the
+  // merge logic then preserves that stale guard forever (a DeepL card guarded white ->
+  // rgb(32,33,34) stayed there even after the compiled sheet arrived with rgb(41,41,41)).
+  // The curtain also stays up in this state, because the sampler keeps reporting the
+  // unguarded plate as big instead of clean.
+  let remotePending = 0;
+  // Also freeze before the first sync at all: the curtain poll and the mutation-fed
+  // audit start at document_start, before any compiled sheet exists, and guarded the
+  // page's raw white plates (the very first guard id on DeepL). The freeze lifts after
+  // the first post-DCL sync applies the adopted sheets; remotePending extends it while
+  // background compiles are still in flight.
+  let firstSyncDone = false;
+  function recountRemotePending() {
+    let n = 0;
+    for (const r of remoteSheets.values()) if (r.inflightHash || r.awaitingApply) n++;
+    remotePending = n;
+  }
+
   function requestRemoteCompile(url, osPrefersDark, extVars, extRoles, varHash) {
     let rec = remoteSheets.get(url);
     if (!rec) {
@@ -767,6 +788,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     const reqKey = `${tokens.cacheKey}|${osPrefersDark ? 1 : 0}|${varHash}`;
     if (rec.inflightHash === reqKey) return;
     rec.inflightHash = reqKey;
+    remotePending++;
 
     try {
       chrome.runtime.sendMessage({
@@ -780,10 +802,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       }, (res) => {
         if (chrome.runtime.lastError || !res || !res.ok) {
           rec.inflightHash = "";
+          rec.failed = true;
+          recountRemotePending();
           // Unreachable 403/opaque CDN stylesheet -> let batched viewport safety net handle visible elements
           if (engineActive && document.body) scheduleViewportAudit(40, document.body, false);
           return;
         }
+        rec.failed = false;
         const hadCss = Boolean(rec.css);
         const prevCss = rec.css;
         rec.rootVars = res.rootVars || {};
@@ -797,18 +822,27 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         rec.paletteKey = tokens.cacheKey;
         rec.varHash = varHash;
         rec.inflightHash = "";
+        // Keep the bg-guard freeze until a sync actually applies this css: clearing it
+        // here let the sampler guard the still-white computed color in the gap before
+        // the scheduled sync adopted the sheet (stale rgb(32,33,34) over rgb(41,41,41)).
+        rec.awaitingApply = rec.css !== prevCss;
+        recountRemotePending();
         setSheetText(rec.outSheet, rec.mediaWrap ? `@media ${rec.mediaWrap}{${rec.css}}` : rec.css);
         if (engineActive) {
           if (rec.css !== prevCss) {
             // The guard rules are still live and already carry the current palette, so the
-            // marks stay for the 25 ms until the re-audit walks back over and restores/extends
+            // marks stay until the re-audit walks back over and restores/extends
             // them. The fresh compiled CSS repaints surfaces the last audit already marked as
             // done (late cross-origin sheet on a static page -> no DOM mutation follows), so
             // queue the audit here instead of trusting the next mutation to arrive.
-            if (rec.css || !hadCss) auditedEls = new WeakSet();
+            // Full re-audit reset only after the curtain is down (a late sheet on a
+            // settled page). During the covered first load the reset forced a whole
+            // extra tree walk per reply; unguarded surfaces are reached there via the
+            // textish/recheckBg paths, the surface watch and the sampler instead.
+            if ((rec.css || !hadCss) && curtainDropped) auditedEls = new WeakSet();
             remoteDirty = true;
             scheduleSheetSync(0);
-            if (document.body) scheduleViewportAudit(25, document.body, false);
+            if (document.body) scheduleViewportAudit(120, document.body, false);
           }
           registerCssSvgUrls(rec.svgUrls);
           scheduleSheetSync();
@@ -816,6 +850,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       });
     } catch {
       rec.inflightHash = "";
+      recountRemotePending();
     }
   }
 
@@ -966,6 +1001,19 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         if (owner && owner.hasAttribute && owner.hasAttribute("data-vsp-fb")) continue;
         try {
           if (s.cssRules) {
+            // Same-origin <link> bundles are the expensive parse+emit on the main thread
+            // (a large bundle costs ~50 ms parse + ~40 ms emit per sync round). The
+            // background worker already compiles cross-origin sheets off-thread and
+            // returns vars+css; routing readable link sheets the same way moves that
+            // cost off the page entirely. The curtain covers the wait for the reply,
+            // and a failed compile marks the record so later syncs fall back to the
+            // local parse below instead of stranding the sheet unthemed.
+            const href = s.href || "";
+            const recFail = href ? remoteSheets.get(href) : null;
+            if (owner && owner.tagName === "LINK" && /^https?:\/\//i.test(href) && !(recFail && recFail.failed)) {
+              pushRemote(href, (owner.media || "").trim());
+              continue;
+            }
             const entry = getOrParseLocalSheet(s);
             for (let k = 0; k < entry.parsed.imports.length; k++) {
               pushRemote(entry.parsed.imports[k].url, entry.parsed.imports[k].media);
@@ -1046,6 +1094,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     colorUsedVars = usedSet;
 
     const baseKey = `${tokens.cacheKey}|${osPrefersDark ? 1 : 0}`;
+    let compiledChanged = remoteDirty;
     const orderedSheets = [coreSheet];
     if (inlineVarDecls.length) orderedSheets.push(varSheet);
 
@@ -1059,6 +1108,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           const svgUrls = [];
           const diff = E.emitCompactCss(parsed.nodes, mergedVars, mergedRoles, tokens, osPrefersDark, it.sheet.href || location.href, svgUrls, sheetDefinedSet);
           setSheetText(outSheet, diff);
+          compiledChanged = true;
           it.entry.outSig = sig;
           if (svgUrls.length) registerCssSvgUrls(svgUrls);
         }
@@ -1070,7 +1120,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           requestRemoteCompile(it.url, osPrefersDark, null, null, "0");
           const created = remoteSheets.get(it.url);
           if (created) created.mediaWrap = mWrap;
-          if (rec && rec.css) orderedSheets.push(rec.outSheet);
+          if (rec && rec.css) { orderedSheets.push(rec.outSheet); rec.awaitingApply = false; }
         } else {
           if (rec.mediaWrap !== mWrap) {
             rec.mediaWrap = mWrap;
@@ -1095,7 +1145,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           if (rec.varHash !== vh) {
             requestRemoteCompile(it.url, osPrefersDark, needsExt ? extVars : null, needsExt ? extRoles : null, vh);
           }
-          if (rec.css) orderedSheets.push(rec.outSheet);
+          if (rec.css) { orderedSheets.push(rec.outSheet); rec.awaitingApply = false; }
         }
       }
     }
@@ -1110,6 +1160,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
     applyAdoptedList(document, orderedSheets);
     remoteDirty = false;
+    sheetVersion++;
+    firstSyncDone = true;
+    recountRemotePending();
 
     // Refresh any open ShadowRoots
     if (shadowRefs.length > 0) {
@@ -1132,8 +1185,17 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         lastInlineScanKey = tokens.cacheKey;
         scanInlineAttrs(document.body);
       }
-      invalidateAudit(400);
-      scheduleViewportAudit(25, document.body, false);
+      // A sync that recompiled nothing (var-merge bookkeeping after a remote reply was
+      // already applied, or a re-run over unchanged sheets) must not re-walk the whole
+      // visible tree: on DeepL that re-audit alone was ~200 ms over the first seconds.
+      // The 120 ms debounce additionally coalesces the burst of audits that follow
+      // several sheets landing in quick succession (the remote-reply path uses the
+      // same debounce; behind the curtain or ahead of the sampler this costs a frame
+      // of theoretical latency, not a visible flash).
+      if (compiledChanged) {
+        if (curtainDropped) invalidateAudit(400);
+        scheduleViewportAudit(120, document.body, false);
+      }
     }
     // A stylesheet arriving (or being re-applied) can reveal white panels without any DOM
     // mutation; re-sample in the coming frame so the reveal never gets painted light.
@@ -1146,7 +1208,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     // While the document is still parsing, render-blocking CSS has just landed and the
     // first paint is imminent: transform immediately instead of waiting out the window.
     if (syncTimer) return;
-    if (document.readyState === "loading") delay = 0;
+    // While the parser is still building, every landed sheet used to trigger an immediate
+    // full parse+emit+apply on the main thread, competing with the page's own boot tasks
+    // (6 syncs / ~100 ms on DeepL). The curtain already covers the viewport from
+    // document_start, so the compiled sheets are not needed to avoid a flash: defer the
+    // first sync to runPostLoad after DOMContentLoaded, where all landed sheets compile
+    // in one coalesced pass. The DCL listener and the load listener both re-check.
+    if (document.readyState === "loading") return;
     syncTimer = setTimeout(() => {
       syncTimer = 0;
       if (engineActive) syncStylesheets();
@@ -1242,8 +1310,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (!sr.__vspAnimObs) {
       sr.__vspAnimObs = true;
       try {
-        sr.addEventListener("animationstart", (ev) => guardCssEffect(ev.target), true);
-        sr.addEventListener("transitionrun", (ev) => guardCssEffect(ev.target), true);
+        sr.addEventListener("animationstart", (ev) => guardCssEffect(ev.target, ev.animationName || ""), true);
+        sr.addEventListener("transitionrun", (ev) => guardCssEffect(ev.target, ev.propertyName || ""), true);
       } catch { /* ignore */ }
     }
     scanInlineAttrs(sr);
@@ -2111,9 +2179,17 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   // Seed the watch from the app shells: the full-page container that a late stylesheet paints
   // white is `main` / `#app` / a top-level wrapper, and the audit queue can be seconds behind.
-  function seedSurfaces() {
+  function seedSurfaces(fromMut) {
     const b = document.body;
     if (!b || !engineActive) return;
+    // Mutation flushes re-seed every 250 ms through the hydration storm; each pass forces
+    // layout over hundreds of candidate rects while the DOM is dirty. When a seeded surface
+    // is still connected the watch is already armed — only a wholesale shell swap (all
+    // seeded nodes disconnected) needs a fresh seed, and the boot timers still re-seed
+    // unconditionally.
+    if (fromMut) {
+      for (const el of surfaceEls) if (el.isConnected) return;
+    }
     const minArea = surfaceMinArea();
     const add = (el) => {
       if (!el || el === b || hasBgGuard(el)) return;
@@ -2190,6 +2266,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // Largest boxes win the 64 slots: icons inherit pe:none and must not crowd out a full screen
   // panel that was registered later in the walk.
   const peNoneEls = new Map();
+  let peCacheSig = "";
+  let peCacheRects = null;
   function registerPeNone(el, area) {
     if (!el || !el.isConnected || peNoneEls.has(el)) return;
     if (peNoneEls.size >= 64) {
@@ -2221,7 +2299,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
     return anyOpaque;
   }
-  function sampleLightPatches(maxHits = 18) {
+  function sampleLightPatches(maxHits = 18, coarse = false) {
+    lastAnySampleAt = performance.now();
     const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
     if (!document.body) return [];
     const rootEl = document.documentElement;
@@ -2229,7 +2308,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     // A thin white bar (28-56 px topbar/header band) slipped between the 40 px rows and read
     // as FOUC while the big card below was guarded: rows are half-step offset and capped at
     // 28 px so no band taller than a text line can hide between two probes.
-    const stepX = Math.max(48, Math.ceil(vw / 6)), stepY = Math.min(40, Math.max(24, Math.ceil(vh / 12)));
+    // Coarse passes run only behind the curtain while the parser is still building: the
+    // viewport is covered anyway, so a thin plate can wait for the full-density passes
+    // that gate the drop, and hit-testing the half-built tree at full density on every
+    // 60 ms poll was a visible slice of first-load main-thread time.
+    const stepX = Math.max(48, Math.ceil(vw / (coarse ? 3 : 4))), stepY = coarse ? Math.max(48, Math.ceil(vh / 12)) : Math.min(48, Math.max(28, Math.ceil(vh / 14)));
     const out = [];
     const seen = new Set();
     // Layers overlap heavily between neighbouring probes; cache computed styles per pass.
@@ -2247,6 +2330,15 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     let peRects = null;
     const peBoxes = () => {
       if (peRects) return peRects;
+      // Cross-pass box cache: rects only move on scroll/layout/sheet changes, and the
+      // registered set changing (size) covers audit registrations. Rebuilding cost a
+      // GCS+rect per registered layer on every sample (~35 ms on DeepL's profile).
+      const sig = (window.scrollY | 0) + "|" + sheetVersion + "|" + peNoneEls.size;
+      if (peCacheRects && peCacheSig === sig) {
+        let alive = true;
+        for (const b of peCacheRects) if (!b.el.isConnected) { alive = false; break; }
+        if (alive) { peRects = peCacheRects; return peRects; }
+      }
       peRects = [];
       if (peNoneEls.size === 0) return peRects;
       for (const el of peNoneEls.keys()) {
@@ -2261,6 +2353,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         if (r.width < 2 || r.height < 2) continue;
         peRects.push({ el, left: r.left, top: r.top, right: r.right, bottom: r.bottom });
       }
+      peCacheSig = sig;
+      peCacheRects = peRects;
       return peRects;
     };
     for (let y = Math.max(8, stepY >> 1); y < vh; y += stepY) {
@@ -2361,6 +2455,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   }
   function guardLightPatches(hits, mode = "ink") {
     if (!hits || !hits.length) return 0;
+    if (remotePending > 0 || !firstSyncDone) return 0;
     const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
     const bigTotal = mode === "safe" && lightHitsTotalArea(hits) >= vpArea * 0.04;
     const writes = [];
@@ -2371,6 +2466,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (mode === "ink" && !(h.inkL >= 0.5)) continue;
       if (mode === "safe" && !(h.inkL >= 0.5) && h.area < vpArea * 0.04 && !bigTotal) continue;
       if (h.bg) { const c = E.parseColor(h.bg); if (!c || c.a < 0.16) continue; }
+      if (bgTransitioning(h.el)) continue;
       const gid = mergedBgGuardId(h.el, h.bg || "", h.role || "bg", h.bgImg || "");
       if (!gid) continue;
       writes.push(h.el, "data-v-fb", gid);
@@ -2396,8 +2492,95 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (!sc || sc.a < 0.16) return -1;
     return E.rgbToOklab(sc.r, sc.g, sc.b)[0];
   }
-  function guardCssEffect(el) {
+  // Loading spinners restart the same animation_name on the same element dozens of times
+  // during a page load; each restart used to re-run the keyframe scan + ancestor style walk
+  // (~140 ms of self time on DeepL's profile). One handling per (element, name) per 800 ms
+  // keeps the cancel+guard for genuinely new effects; restarts inside the window are
+  // covered by the light-watch sampler backstop.
+  const cssEffectSeen = new WeakMap();
+  // An element mid-transition on background-color reads its ANIMATED (still light)
+  // computed color; guarding that snapshot wrote a permanent dark guard over a surface
+  // the compiled sheet was already painting dark (translucent panel cards: the compiled
+  // rgb(41,41,41) hid under a stale rgb(32,33,34) guard). Callers invoke this only for
+  // elements already judged light, so the getAnimations() cost stays off the hot path.
+  function bgTransitioning(el) {
+    let anims;
+    try { anims = el.getAnimations(); } catch { return false; }
+    for (const a of anims) {
+      if (a.playState !== "running" && a.playState !== "pending") continue;
+      const tp = a.transitionProperty;
+      if (tp) { if (/background/.test(tp)) return true; continue; }
+      try {
+        const kfs = a.effect && a.effect.getKeyframes ? a.effect.getKeyframes() : [];
+        for (const k of kfs) if (k.backgroundColor || k.background) return true;
+      } catch { /* ignore */ }
+    }
+    return false;
+  }
+
+  // For a running background TRANSITION, the destination (last keyframe) decides: a
+  // transition the compiled sheet just started from light to dark must be left alone —
+  // guardCssEffect otherwise cancelled it and guarded the light from-value, pinning
+  // surfaces at the stale guard colour forever (DeepL panels: rgb(41,41,41) under a
+  // rgb(32,33,34) guard). Returns null when no bg transition is running.
+  const bgDestCache = new WeakMap();
+  function bgTransitionDest(el) {
+    const hit = bgDestCache.get(el);
+    if (hit && performance.now() - hit.t < 120) return hit.v;
+    const v = bgTransitionDestUncached(el);
+    bgDestCache.set(el, { t: performance.now(), v });
+    return v;
+  }
+  function bgTransitionDestUncached(el) {
+    let anims;
+    try { anims = el.getAnimations(); } catch { return null; }
+    for (const a of anims) {
+      if (a.playState !== "running" && a.playState !== "pending") continue;
+      const tp = a.transitionProperty;
+      if (!tp || !/background/.test(tp)) continue;
+      let kfs;
+      try { kfs = a.effect && a.effect.getKeyframes ? a.effect.getKeyframes() : []; } catch { continue; }
+      for (let i = kfs.length - 1; i >= 0; i--) {
+        const v = kfs[i].backgroundColor || kfs[i].background;
+        if (!v) continue;
+        const cols = String(v).match(/rgba?\([^)]+\)|#[0-9a-f]{3,8}\b/gi) || [];
+        for (const col of cols) {
+          const lum = colorLum(col);
+          if (lum >= 0) return { destLight: lum >= 0.62 };
+        }
+        break;
+      }
+      return { destLight: true };
+    }
+    return null;
+  }
+
+  function guardCssEffect(el, nameKey) {
     if (!engineActive || !el || el.nodeType !== 1 || !el.isConnected) return;
+    if (remotePending > 0 || !firstSyncDone) return;
+    if (nameKey) {
+      let seen = cssEffectSeen.get(el);
+      if (!seen) { seen = new Map(); cssEffectSeen.set(el, seen); }
+      const t = performance.now();
+      if (t - (seen.get(nameKey) || 0) < 800) return;
+      seen.set(nameKey, t);
+    }
+    // Sub-icon targets (spinners, glyphs, caret spans) dominate the event stream on
+    // animation-heavy pages and can neither paint a plate nor cover one: the late area
+    // check already refuses to guard them, so skip the keyframe scan + ancestor style
+    // walk entirely below 0.25% of the viewport. The sampler still catches any plate a
+    // small element might reveal.
+    {
+      let rr = null;
+      try { rr = el.getBoundingClientRect(); } catch { /* ignore */ }
+      if (rr && rr.width * rr.height < (window.innerWidth || 1280) * (window.innerHeight || 800) * 0.0025) {
+        return;
+      }
+    }
+    // A background transition heading to a dark destination (the compiled sheet turning
+    // this surface dark right now) must not be cancelled/guarded from its light start.
+    const dest0 = bgTransitionDest(el);
+    if (dest0 && !dest0.destLight) return;
     let anims = [];
     try { anims = el.getAnimations(); } catch { return; }
     let lightBg = "", plate = null, plateRole = "bg", plateImg = "";
@@ -2428,6 +2611,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       }
       const c = E.parseColor(cs.backgroundColor);
       if (c && c.a >= 0.16) {
+        const dc = bgTransitionDest(cur);
+        if (dc && !dc.destLight) break;
         if (E.rgbToOklab(c.r, c.g, c.b)[0] >= 0.62) { plate = cur; plateRole = cur === document.body ? "bg-canvas" : "bg"; if (!lightBg) lightBg = cs.backgroundColor; }
         break;
       }
@@ -2449,8 +2634,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     target.setAttribute("data-v-fb", gid);
     bgGuardedEls.add(target);
   }
-  document.addEventListener("animationstart", (ev) => guardCssEffect(ev.target), true);
-  document.addEventListener("transitionrun", (ev) => guardCssEffect(ev.target), true);
+  document.addEventListener("animationstart", (ev) => guardCssEffect(ev.target, ev.animationName || ""), true);
+  document.addEventListener("transitionrun", (ev) => guardCssEffect(ev.target, ev.propertyName || ""), true);
 
   // True once the page has actually rendered something: text, a media/control box or a
   // viewport-sized container. An empty SPA shell (`<div id=app></div>`) returns false, so the
@@ -2495,13 +2680,22 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (!document.body) { curtainPoll = setTimeout(curtainTick, 50); return; }
     if (!curtainArmedAt) curtainArmedAt = performance.now();
     const now = performance.now();
+    // Ready-phase polls shrink to 8 ms near the drop thresholds; sampling the full probe
+    // grid on each one re-runs ~144 hit tests for a verdict that cannot have changed in
+    // 40 ms. Reuse the last pass and wake again when it could matter.
+    if (now - lastAnySampleAt < 40) { curtainPoll = setTimeout(curtainTick, 40); return; }
+    // While bg guarding is frozen (first compile not applied yet / SW compiles in
+    // flight) a sample can neither guard nor clear: the curtain stays up regardless.
+    // Poll cheaply until the freeze lifts instead of hit-testing on every tick.
+    if (!firstSyncDone || remotePending > 0) { curtainPoll = setTimeout(curtainTick, 100); return; }
     const vpArea = (window.innerWidth || 1280) * (window.innerHeight || 800);
-    let hits = sampleLightPatches();
+    const coarse = document.readyState === "loading";
+    let hits = sampleLightPatches(18, coarse);
     let big = lightHitsTotalArea(hits) >= vpArea * 0.04;
     if (big) {
       guardLightPatches(hits, "safe");
       lastBigPlateAt = now;
-      hits = sampleLightPatches();
+      hits = sampleLightPatches(18, coarse);
       big = lightHitsTotalArea(hits) >= vpArea * 0.04;
     }
     const stable = now - Math.max(lastBigPlateAt, curtainArmedAt);
@@ -2514,7 +2708,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     // is ready and clean, wake exactly when the 260/220 thresholds first hold instead of
     // overshooting them by up to a full 60 ms poll interval on every fast page.
     const wakeAt = Math.max(curtainArmedAt + 261, Math.max(lastBigPlateAt, curtainArmedAt) + 221);
-    const delay = big || !ready ? 60 : Math.min(60, Math.max(8, wakeAt - now));
+    const delay = big || !ready ? (document.readyState === "loading" ? 100 : 60) : Math.min(60, Math.max(8, wakeAt - now));
     if (now - curtainArmedAt < CURTAIN_MAX_MS || provisionalDark) curtainPoll = setTimeout(curtainTick, delay);
     // A parser that is still loading at the cap has not rendered its app yet; hold a little
     // longer (hard stop at 2x) instead of uncovering a blank shell that paints white later.
@@ -2532,6 +2726,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   let lightWatchTicks = 0;
   let lightWatchRaf = 0;
   let lastLightSampleAt = 0;
+  // Every sampler (curtain poll, light-watch timer, mutation rAF kick) used to run its own
+  // 144-probe hit-test pass on its own clock: timer+rAF pairs sampled twice inside 100 ms and
+  // the curtain's ready-phase polls dropped to 8 ms spacing. One shared timestamp gates all
+  // three so a pass that just ran is never repeated by the next caller a few ms later.
+  let lastAnySampleAt = 0;
   let lightKickTimer = 0;
   let lightShiftObs = null;
   let flashCoverUntil = 0;
@@ -2562,6 +2761,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   function lightWatchSample() {
     if (!engineActive) return 0;
+    // Timer ticks and mutation rAF kicks share this entry point; if either just sampled,
+    // the second pass a few ms later re-runs the full probe grid for nothing.
+    if (performance.now() - lastAnySampleAt < 350) return 0;
+    if (!firstSyncDone || remotePending > 0) return 0;
     lastLightSampleAt = performance.now();
     const hits = sampleLightPatches();
     if (!hits.length) return 0;
@@ -2601,7 +2804,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (document.visibilityState !== "hidden") lightWatchSample();
     const n = ++lightWatchTicks;
     const hidden = document.visibilityState === "hidden";
-    const d = hidden ? 1200 : n < 20 ? 120 : n < 60 ? 300 : 1000;
+    // The timer chain is only the backstop: mutation kicks sample in the next frame and
+    // every stylesheet landing goes through syncStylesheets -> kickLightWatch. At the old
+    // 120 ms cadence the backstop alone cost ~270 ms of hit-testing over a 7 s DeepL load
+    // (26 full-grid passes) for plates the kicks had already caught.
+    const d = hidden ? 1200 : n < 3 ? 500 : n < 12 ? 1500 : 3000;
     lightWatchTimer = setTimeout(lightWatchTick, d);
   }
   // DOM mutation / layout shift hook: sample in the coming frame, before it is painted.
@@ -2609,10 +2816,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     if (!engineActive || !curtainDropped || lightWatchRaf || lightKickTimer) return;
     // A full 72-probe viewport sample ran on every animation frame while a framework was
     // re-rendering (~50 ms/frame on heavy pages). Throttle mutation-triggered samples to
-    // 100 ms with a trailing timeout: isolated mutations still sample in the next frame
+    // 350 ms with a trailing timeout: isolated mutations still sample in the next frame
     // (the gate only bites right after a sample), and the timer chain keeps sampling
     // during a continuous mutation stream.
-    const wait = 100 - (performance.now() - lastLightSampleAt);
+    const wait = 350 - (performance.now() - lastLightSampleAt);
     if (wait > 0) {
       lightKickTimer = setTimeout(() => { lightKickTimer = 0; kickLightWatch(); }, wait);
       return;
@@ -2643,14 +2850,25 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     lightWatchTicks = 0;
   }
 
+  // Last verified signature per surface: rect + sheet version + foreign-mutation stamp.
+  // An unchanged signature means the computed background cannot have changed, so the
+  // per-tick style read is skipped (the watch ticks at 250 ms over ~20 shells).
+  const surfaceSig = new WeakMap();
+
   function recheckSurfaces() {
     surfaceTimer = 0;
     if (!engineActive || surfaceEls.size === 0) return;
+    if (remotePending > 0 || !firstSyncDone) { surfaceTimer = setTimeout(recheckSurfaces, 150); return; }
     const writes = [];
     for (const el of surfaceEls) {
       if (!el.isConnected || hasBgGuard(el)) { surfaceEls.delete(el); continue; }
-      let r, cs;
-      try { r = el.getBoundingClientRect(); cs = getComputedStyle(el); } catch { surfaceEls.delete(el); continue; }
+      let r;
+      try { r = el.getBoundingClientRect(); } catch { surfaceEls.delete(el); continue; }
+      const sig = r.width + "x" + r.height + "@" + Math.round(r.top + (window.scrollY || 0)) + "|" + sheetVersion + "|" + lastMutAt;
+      if (surfaceSig.get(el) === sig) continue;
+      surfaceSig.set(el, sig);
+      let cs;
+      try { cs = getComputedStyle(el); } catch { surfaceEls.delete(el); continue; }
       if (r.width * r.height < 12000) { surfaceEls.delete(el); continue; }
       if (cs.display === "none" || cs.visibility === "hidden") { surfaceEls.delete(el); continue; }
       const bgStr = cs.backgroundColor;
@@ -2659,12 +2877,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       const [bL, ba, bb] = E.rgbToOklab(bc.r, bc.g, bc.b);
       const bC = Math.hypot(ba, bb);
       if (bL < 0.62 || (bL < 0.72 && bC >= 0.115)) { surfaceEls.delete(el); continue; }
+      if (bgTransitioning(el)) continue;
       const gid = mergedBgGuardId(el, bgStr, "bg");
       if (gid) { writes.push(el, "data-v-fb", gid); bgGuardedEls.add(el); }
     }
     if (guardDirty) flushGuardSheets();
     if (writes.length) commitWriteTriples(writes);
-    if (surfaceEls.size > 0 && ++surfaceTicks < 45) surfaceTimer = setTimeout(recheckSurfaces, 90);
+    if (surfaceEls.size > 0 && ++surfaceTicks < 12) surfaceTimer = setTimeout(recheckSurfaces, 400);
   }
 
   function runAuditSlice() {
@@ -2675,6 +2894,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
 
     const t0 = performance.now();
+    const recentMutSlice = performance.now() - lastMutAt < 1500;
     const vh = window.innerHeight || 900;
     const writes = [];
     const svgWrites = [];
@@ -2727,11 +2947,26 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
       if (el.shadowRoot) registerShadow(el.shadowRoot);
 
+      // Seen-element fast path, before any layout/style read: a non-text container that
+      // already carries its bg guard needs nothing on ordinary passes (new nodes arrive
+      // via mutation enqueues, sheet changes reset `seen`), and on a quiet page (no
+      // foreign mutation for 1.5 s) even text carriers have nothing to re-verify —
+      // syncs reset `seen` when their inputs change. Previously every pop paid a
+      // getBoundingClientRect first (~7.7k reads / 7 s to audit only ~2.7k elements).
+      let textishPre = null;
+      if (auditedEls.has(el) && el !== document.body && el !== document.documentElement) {
+        textishPre = FORM_TAGS.has(tag) || tag === "I" || !el.firstElementChild || hasDirectText(el);
+        if ((!textishPre && hasBgGuard(el)) || !recentMutSlice) continue;
+      }
+
       const isRootContainer = el === document.body || el === document.documentElement;
       const rect = isRootContainer ? null : el.getBoundingClientRect();
 
       // Subtree pruning: skip ENTIRE 250-node offscreen product card in 1 check!
-      if (rect && rect.height > 24 && (rect.bottom < -220 || rect.top > vh + 220)) {
+      // Any positive-height box fully outside the margin prunes (not just >24px):
+      // offscreen leaves were previously walked + style-read only to be deferred by
+      // the scroll crawl anyway, and hydration churn produced thousands of them.
+      if (rect && rect.height > 0 && (rect.bottom < -220 || rect.top > vh + 220)) {
         // Remember the skipped root so a scroll can crawl it; without this the only
         // way back was re-queueing the WHOLE body on every scroll (24k nodes -> 679 ms/6 s).
         if (!auditedEls.has(el)) { auditedEls.add(el); const sy = window.scrollY || 0; pendingVisibleEls.set(el, [rect.top + sy, rect.bottom + sy]); }
@@ -2749,16 +2984,23 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         }
       }
 
-      // Queue children (pushed in reverse for natural top-to-bottom paint order)
-      const kids = el.children;
-      for (let i = kids.length - 1; i >= 0; i--) {
-        auditQueue.push(kids[i]);
-      }
-
       // Layout-heavy nodes are audited once (cheap). Text & icon carriers are re-verified on
       // every pass so late-loading CSS-in-JS / SPA theme swaps can never leave dark ink on dark.
       const seen = auditedEls.has(el);
-      const textish = FORM_TAGS.has(tag) || tag === "I" || !el.firstElementChild || hasDirectText(el);
+      const textish = textishPre !== null ? textishPre : (FORM_TAGS.has(tag) || tag === "I" || !el.firstElementChild || hasDirectText(el));
+
+      // Queue children (pushed in reverse for natural top-to-bottom paint order). A seen,
+      // non-text container that already carries its background guard has no work left for
+      // its subtree on ordinary passes: new nodes arrive via the mutation path, sheet
+      // changes reset `seen`, and text carriers under it are reached through their own
+      // enqueue on those events. Re-walking guarded card subtrees on every pass was the
+      // audit's largest repeat cost on card-heavy pages.
+      if (!seen || textish || !hasBgGuard(el)) {
+        const kids = el.children;
+        for (let i = kids.length - 1; i >= 0; i--) {
+          auditQueue.push(kids[i]);
+        }
+      }
       // A container is normally audited once. A stylesheet that lands AFTER that pass (CSS
       // modules, async chunks) can still paint it white; as long as it carries no background
       // guard, re-check the handful of large surfaces instead of trusting the one-shot mark.
@@ -2801,7 +3043,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
       // 1. Runtime CSS mask-image dark icons (Iconify / UnoCSS / Nuxt)
       const hasMask = (cs.webkitMaskImage && cs.webkitMaskImage !== "none") || (cs.maskImage && cs.maskImage !== "none");
-      if (hasMask) {
+      if (hasMask && firstSyncDone && remotePending === 0) {
         const mc = E.parseColor(cs.backgroundColor);
         if (mc && mc.a >= 0.3 && E.rgbToOklab(mc.r, mc.g, mc.b)[0] < 0.56) {
           const id = internGuard(cs.backgroundColor, "fg", "", "", "", false);
@@ -2903,6 +3145,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       // pseudo plates stay layout-pass-only work (they never change on a re-check).
       const recentMut = performance.now() - lastMutAt < 1500;
       const bgRecheck = !seen || recheckBg || (textish && !bgGuardedEls.has(el) && recentMut);
+      const bgFrozen = remotePending > 0 || !firstSyncDone;
       if (bgRecheck && !hasMask) {
       if (bgStr && bgStr !== "rgba(0, 0, 0, 0)" && bgStr !== "transparent") {
         const bc = E.parseColor(bgStr);
@@ -2910,7 +3153,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           const [bL, ba, bb] = E.rgbToOklab(bc.r, bc.g, bc.b);
           const bC = Math.hypot(ba, bb);
           if (bL >= 0.62 && !(bL < 0.72 && bC >= 0.115)) {
-            if (!rect || !isSwitchKnobOrColorSwatch(el, rect, cs, bc)) {
+            if (!bgFrozen && !bgTransitioning(el) && (!rect || !isSwitchKnobOrColorSwatch(el, rect, cs, bc))) {
               fbBg = bgStr;
             }
           }
@@ -3208,8 +3451,10 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               if ((fL - effL) < 0.26 || darkInkOk) fbFg = "!#141517";
             } else if (effAnc && effAnc !== el && effC < 0.055 && effL >= 0.64) {
               const ancRole = (effAnc === document.body || effAnc.id === "app" || effAnc.id === "__next" || effAnc.id === "__nuxt" || effAnc.id === "root") ? "bg-canvas" : "bg";
-              const aid = mergedBgGuardId(effAnc, effBgStr, ancRole);
-              if (aid) writes.push(effAnc, "data-v-fb", aid);
+              if (!bgFrozen && !bgTransitioning(effAnc)) {
+                const aid = mergedBgGuardId(effAnc, effBgStr, ancRole);
+                if (aid) writes.push(effAnc, "data-v-fb", aid);
+              }
             } else if (effAnc && effAnc !== el && effC >= 0.08 && effL < 0.58 && (fL - effL) < 0.34) {
               // Tinted light ink on a saturated mid-dark brand surface (salmon "IDIOM" label on a red card:
               // 2.6:1) -> pure white. Already-white labels have fL-effL ~0.48 and are left untouched.
@@ -3227,8 +3472,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
               // mid-tone backdrop, or the text element's OWN light plate): darken the matching
               // backdrop instead of leaving lifted ink on it. Own plate -> fbBg guard below.
               if (effAnc === el) {
-                fbBg = effBgStr;
-              } else {
+                if (!bgFrozen && !bgTransitioning(el)) fbBg = effBgStr;
+              } else if (!bgFrozen && !bgTransitioning(effAnc)) {
                 const ancRole2 = (effAnc === document.body || effAnc.id === "app" || effAnc.id === "__next" || effAnc.id === "__nuxt" || effAnc.id === "root") ? "bg-canvas" : "bg";
                 const aid2 = mergedBgGuardId(effAnc, effBgStr, ancRole2);
                 if (aid2) writes.push(effAnc, "data-v-fb", aid2);
@@ -3633,6 +3878,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       if (pendingSubtrees.size > 0) {
         for (const sub of pendingSubtrees) {
           if (!sub.isConnected) continue;
+          // Nested inserts in one batch enqueue the same subtree twice (ancestor walk
+          // already covers descendants when the ancestor is queued).
+          let covered = false;
+          for (let p = sub.parentElement; p && !covered; p = p.parentElement) if (pendingSubtrees.has(p)) covered = true;
+          if (covered) continue;
           if (sub.tagName === "IMG") {
             mediaQueuedEls.delete(sub);
             enqueueMediaImg(sub);
@@ -3648,19 +3898,33 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       // throttled, and only while the first seconds of the page's life are still running.
       if (performance.now() - bootAt < 8000 && performance.now() - lastSeedAt > 250) {
         lastSeedAt = performance.now();
-        seedSurfaces();
+        seedSurfaces(true);
       }
     };
 
     mutObserver = new MutationObserver((list) => {
       if (!engineActive) return;
-      lastMutAt = performance.now();
+      // lastMutAt tracks FOREIGN page mutations only: our own guard writes (inline
+      // style escalations on data-v-inl/data-v-fbl elements) used to keep it fresh
+      // forever, so the audit's quiet-page skips never engaged and every pass
+      // re-verified the whole seen tree.
+      let foreignMut = false;
       let needSync = false;
       let addedEl = false;
       let shadowDirty = null;
 
       for (let i = 0; i < list.length; i++) {
         const m = list[i];
+        if (m.type === "childList") {
+          for (let j = 0; j < m.addedNodes.length && !foreignMut; j++) {
+            const n = m.addedNodes[j];
+            if (n.nodeType !== 1 || !(n.id === CURTAIN_ID || n.id === EARLY_BASE_ID || n.hasAttribute("data-vsp-fb"))) foreignMut = true;
+          }
+          for (let j = 0; j < m.removedNodes.length && !foreignMut; j++) foreignMut = true;
+        } else {
+          const t0 = m.target;
+          if (!(t0 && t0.nodeType === 1 && m.attributeName === "style" && (t0.hasAttribute("data-v-inl") || t0.hasAttribute("data-v-fbl")))) foreignMut = true;
+        }
         // A <style>/<link> landing inside an open ShadowRoot must be compiled right now:
         // the next style recalc paints that root, and the delayed document sync is too late.
         {
@@ -3749,6 +4013,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         }
       }
 
+      if (foreignMut) lastMutAt = performance.now();
+
       if (shadowDirty) {
         const osDarkNow = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
         for (const sr of shadowDirty) {
@@ -3825,10 +4091,18 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       const mc = meta ? (meta.getAttribute("content") || "").trim().toLowerCase() : "";
       const metaDarkOnly = mc === "dark" || mc === "only dark";
 
+      const probeCsCache = new Map();
+      const probeCs = (node) => {
+        let cs = probeCsCache.get(node);
+        if (cs === undefined) { try { cs = getComputedStyle(node); } catch { cs = null; } probeCsCache.set(node, cs); }
+        return cs;
+      };
+
       const opaqueLum = (el) => {
         let cur = el;
         while (cur && cur.nodeType === 1) {
-          const c = E.parseColor(getComputedStyle(cur).backgroundColor);
+          const pcs = probeCs(cur);
+          const c = pcs ? E.parseColor(pcs.backgroundColor) : null;
           if (c && c.a >= 0.5) return E.rgbToOklab(c.r, c.g, c.b)[0];
           cur = cur.parentElement;
         }
@@ -3868,7 +4142,8 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
             if (tg === "IMG" || tg === "VIDEO" || tg === "CANVAS" || tg === "SVG" || tg === "BUTTON" || tg === "A") {
               cur = cur.parentElement; continue;
             }
-            const cs = getComputedStyle(cur);
+            const cs = probeCs(cur);
+            if (!cs) { cur = cur.parentElement; continue; }
             if (cs.position === "fixed" && cur.getBoundingClientRect().height < vh * 0.7) {
               cur = null; break; // Ignore floating dark cookie banners / chat widgets!
             }
@@ -4113,11 +4388,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       // Attach coreSheet immediately at document_start -> 0 ms white flash!
       if (document.readyState === "loading") {
         applyAdoptedList(document, [coreSheet]);
-        // The parser may already have inserted render-blocking CSS. Rewrite it in this task
-        // (same-origin synchronously, cross-origin off-thread) and keep watching for more,
-        // instead of waiting for DOMContentLoaded ~1-3 s later.
+        // No full compile in this task: the curtain covers the viewport until the first
+        // post-DCL sync + audit drain, so compiling every sheet the parser inserts runs
+        // the full parse/emit cost several times over during the page's own boot. Keep
+        // watching for insertions; runPostLoad compiles once after DOMContentLoaded.
         startObserver();
-        syncStylesheets();
       } else {
         removeEarlyColors();
         if (prevKey !== tokens.cacheKey) {
@@ -4250,13 +4525,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     }
     startRootThemeWatcher();
     if (engineActive) {
-      seedSurfaces();
+      // No upfront seed pass: the audit slice registers visible surfaces itself as it
+      // walks, and the mutation flush re-seeds after a wholesale shell swap. The seed's
+      // forced-layout walk over the hydrating tree cost ~25-30 ms here for coverage the
+      // audit provides moments later (behind the curtain either way).
       startCurtainPoll(0);
       // Hydration replaces the shell at unpredictable times: re-seed a few times instead of
       // trusting the DOM shape that existed at DOMContentLoaded.
-      for (const d of [160, 420, 900, 1700]) {
-        setTimeout(() => { if (engineActive) seedSurfaces(); }, d);
-      }
+      // No timed re-seeds: the audit slice registers visible surfaces itself, the
+      // mutation flush re-seeds after a wholesale shell swap, and each extra seed
+      // forced a layout over the (dirty, hydrating) tree for ~15-20 ms.
       syncStylesheets();
       startObserver();
     }
@@ -4302,7 +4580,11 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {
-      runPostLoad();
+      // One tick later: the native-dark probe (two document-wide recalcs) and the first
+      // full compile used to run inside the DCL dispatch itself, inflating the DCL
+      // timestamp by ~80 ms and delaying every later DCL listener. The curtain is still
+      // up at this point, so nothing flashes in the gap.
+      setTimeout(runPostLoad, 0);
     }, { once: true });
     window.addEventListener("load", () => {
       // No second full native-dark probe: the root theme watcher already reacts to class /
