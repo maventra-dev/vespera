@@ -4072,7 +4072,16 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     return Boolean(cls && ROOT_DARK_CLASS_RE.test(cls));
   }
 
+  // Set by checkNativeDark when the dark verdict rests on an EXPLICIT declaration
+  // (color-scheme: dark meta/computed, a dark root marker, or prefers-dark media
+  // paired with a declared dark scheme) on top of a dark surface vote. A loader
+  // splash passes the surface vote alone but carries no declaration, so it stays
+  // provisional; a declared-dark surface is skipped in the first probe instead
+  // of paying for a compile + guards + a held curtain behind two rechecks.
+  let nativeDarkStrong = false;
+
   function checkNativeDark() {
+    nativeDarkStrong = false;
     const root = document.documentElement;
     if (!root || !document.body) return false;
 
@@ -4171,20 +4180,44 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         }
       }
 
+      // Explicit dark declarations, read from the site's own signals (our adopted
+      // sheets are stripped above, so the computed scheme is the site's unless the
+      // early-base style is still mounted - post-load probes remove it first):
+      //  - dark-only scheme (meta or computed `color-scheme: dark` / `only dark`)
+      //  - a dark root/body marker (data-theme="dark", .dark, ...)
+      //  - a declared scheme list containing dark while the OS prefers dark:
+      //    the site renders its dark palette under this media, so the pairing is
+      //    a declaration that the dark surfaces below are its dark theme.
+      const computedScheme = (probeCs(root) && probeCs(root).colorScheme) || "";
+      const schemeText = (mc + " " + String(computedScheme)).toLowerCase();
+      const schemeTokens = schemeText.split(/\s+/).filter(Boolean);
+      const schemeDarkOnly = metaDarkOnly || schemeTokens.length === 1 && schemeTokens[0] === "dark" ||
+        schemeTokens.length === 2 && schemeTokens[0] === "only" && schemeTokens[1] === "dark";
+      const explicitMarker = hasExplicitDarkMarker(root) || hasExplicitDarkMarker(document.body);
+      const explicitDark = schemeDarkOnly || explicitMarker;
+      const osPrefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      const mediaDark = osPrefersDark && schemeTokens.indexOf("dark") >= 0;
+
       if (samples.length > 0) {
         let darkVotes = 0;
         for (let si = 0; si < samples.length; si++) if (samples[si] < 0.44) darkVotes++;
         isDark = (darkVotes / samples.length) >= 0.60;
-      } else if (metaDarkOnly || hasExplicitDarkMarker(root) || hasExplicitDarkMarker(document.body)) {
+        // A dark-only declaration / dark root marker is the site stating its theme;
+        // a light majority of content cards under it does not make it a light site.
+        // (mediaDark alone does NOT override the vote: a scheme-listing site that
+        // renders light surfaces under prefers-dark is a light site.)
+        if (explicitDark) isDark = true;
+      } else if (explicitDark || mediaDark) {
         isDark = true;
       }
 
       // Inside an embedded frame the surface vote is unreliable (skeletons, empty modals,
       // transparent bodies). Only an EXPLICIT `dark` declaration may auto-skip a sub-frame.
-      if (isDark && !IS_TOP && !metaDarkOnly &&
-        !hasExplicitDarkMarker(root) && !hasExplicitDarkMarker(document.body)) {
+      if (isDark && !IS_TOP && !explicitDark) {
         isDark = false;
       }
+
+      nativeDarkStrong = isDark && (explicitDark || mediaDark);
     } catch {
       isDark = false;
     }
@@ -4443,7 +4476,17 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
           auditedEls = new WeakSet();
           guardDirty = true;
         }
-        syncStylesheets();
+        if (provisionalDark) {
+          // Provisional native-dark verdict: the surface reads dark but no explicit
+          // declaration backs it, so the rechecks may still flip this to a real
+          // theme. Compiling every sheet (and guarding) for a page that is about
+          // to be skipped is pure waste behind the held curtain - canvas only,
+          // exactly like the loading branch. A flip to light re-runs this path
+          // with provisionalDark false and compiles for real.
+          applyAdoptedList(document, [coreSheet]);
+        } else {
+          syncStylesheets();
+        }
         startObserver();
       }
     } else {
@@ -4472,6 +4515,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
 
   function applyFromConfig(raw) {
     currentConfig = raw;
+    let needNativeRecheck = false;
+    if (nativeProbePending && !nativeProbeDone && document.readyState !== "loading" && document.body) {
+      nativeProbePending = false;
+      if (raw && raw.autoSkipDark === true) needNativeRecheck = postLoadNativeProbe();
+      else nativeProbeDone = true;
+    }
     const res = resolveConfig(raw);
     if (provisionalDark && !res.active && res.reason !== "native_dark") provisionalDark = false;
     lastState = {
@@ -4483,6 +4532,7 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     };
     if (res.active) applySettings(res.effective);
     else disableAll();
+    if (needNativeRecheck) scheduleNativeRecheck();
 
     try { sessionStorage.setItem(FAST_KEY, JSON.stringify({ active: res.active, effective: res.effective })); } catch { /* ignore */ }
     if (IS_TOP) {
@@ -4504,6 +4554,27 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
   // lands; the old single probe locked them out permanently (white page, no theme, no
   // retry). Keep the verdict provisional and re-measure the surface a few times.
   let nativeRecheckTimers = [];
+  // On a fast page DOMContentLoaded can fire before the async storage reply lands.
+  // runPostLoad then has no config to probe with and used to skip the native-dark
+  // verdict entirely: the engine stayed on a dark page forever (root-theme watcher
+  // only fires on class/data-theme mutations a static dark page never makes).
+  // The pending flag hands the probe to the first applyFromConfig that has config.
+  let nativeProbePending = false;
+  let nativeProbeDone = false;
+
+  // The post-load probe: strip the forced canvas colors, read the real surfaces,
+  // and settle detected/provisional. Strong (declared) dark is final at once;
+  // vote-only dark stays provisional for the rechecks.
+  function postLoadNativeProbe() {
+    removeEarlyColors();
+    const nativeDark = checkNativeDark();
+    nativeProbeDone = true;
+    const strong = nativeDark && nativeDarkStrong;
+    const provisional = nativeDark && !strong && currentConfig.autoSkipDark === true;
+    detectedNativeDark = provisional ? false : nativeDark;
+    provisionalDark = provisional;
+    return provisional || detectedNativeDark;
+  }
   function clearNativeRecheck() {
     for (let i = 0; i < nativeRecheckTimers.length; i++) clearTimeout(nativeRecheckTimers[i]);
     nativeRecheckTimers = [];
@@ -4559,13 +4630,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     // disabled, and the user saw the whole light app for ~600 ms before the recheck
     // re-enabled the theme - the "white flash, then dark mode" report.
     if (currentConfig) {
-      removeEarlyColors();
-      const nativeDark = checkNativeDark();
-      const provisional = nativeDark && currentConfig.autoSkipDark === true;
-      detectedNativeDark = provisional ? false : nativeDark;
-      provisionalDark = provisional;
+      const needRecheck = postLoadNativeProbe();
       applyFromConfig(currentConfig);
-      if (provisional || detectedNativeDark) scheduleNativeRecheck();
+      if (needRecheck) scheduleNativeRecheck();
+    } else {
+      // Storage has not replied yet on this fast page: hand the probe to the first
+      // applyFromConfig (see nativeProbePending above) instead of losing it.
+      nativeProbePending = true;
     }
     startRootThemeWatcher();
     if (engineActive) {
@@ -4579,7 +4650,9 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
       // No timed re-seeds: the audit slice registers visible surfaces itself, the
       // mutation flush re-seeds after a wholesale shell swap, and each extra seed
       // forced a layout over the (dirty, hydrating) tree for ~15-20 ms.
-      syncStylesheets();
+      // Provisional-dark skips the compile just like applySettings does: canvas
+      // only behind the curtain until the rechecks settle the verdict.
+      if (!provisionalDark) syncStylesheets();
       startObserver();
     }
     // Late CSS-in-JS can mutate rules without any DOM mutation. Check for real rule changes
