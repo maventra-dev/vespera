@@ -4084,6 +4084,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
     nativeDarkStrong = false;
     const root = document.documentElement;
     if (!root || !document.body) return false;
+    // Probe hygiene for EVERY caller (post-load probe, rechecks, root-theme watcher):
+    // the early-base style forces `:root{color-scheme:dark}` + dark canvas, so a probe
+    // that reads surfaces/scheme while it is still mounted measures our own forced
+    // colors, not the site's. The curtain (a separate style) keeps the viewport
+    // covered while these are stripped, so removing them here cannot flash.
+    removeEarlyColors();
 
     const prevMode = root.getAttribute("data-vsp");
     const savedAdopted = SUPPORTS_ADOPTED ? document.adoptedStyleSheets.slice() : null;
@@ -4202,11 +4208,13 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         let darkVotes = 0;
         for (let si = 0; si < samples.length; si++) if (samples[si] < 0.44) darkVotes++;
         isDark = (darkVotes / samples.length) >= 0.60;
-        // A dark-only declaration / dark root marker is the site stating its theme;
-        // a light majority of content cards under it does not make it a light site.
-        // (mediaDark alone does NOT override the vote: a scheme-listing site that
-        // renders light surfaces under prefers-dark is a light site.)
-        if (explicitDark) isDark = true;
+        // The verdict follows the RENDERED surfaces: a dark declaration (meta/computed
+        // color-scheme, root marker) makes a dark vote strong/immediate below, but it
+        // must never override a light-majority render. A site that declares dark yet
+        // paints light cards (stale declaration, mixed theme) stays themed so its
+        // bright surfaces are darkened instead of being stranded by the skip.
+        // (mediaDark likewise never overrides: a scheme-listing site that renders
+        // light surfaces under prefers-dark is a light site.)
       } else if (explicitDark || mediaDark) {
         isDark = true;
       }
@@ -4619,7 +4627,12 @@ html[data-vsp="filter"][data-vsp-canvas="1"] canvas{filter:invert(1) hue-rotate(
         }
       }
     };
-    const delays = [600, 1300, 2400, 4200, 7000];
+    // Settle fast: two consecutive dark probes are reachable at +800 ms, so a
+    // vote-only dark site drops the curtain and goes native-no-op within ~1 s
+    // instead of holding the forced canvas for ~2 s. A dark splash that swaps
+    // to a light app at ~700 ms is still caught by the +800 ms probe (light ->
+    // theme on), and later swaps are caught by the remaining probes/watcher.
+    const delays = [350, 800, 1500, 2600, 4500];
     for (let i = 0; i < delays.length; i++) nativeRecheckTimers.push(setTimeout(probe, delays[i]));
   }
 
