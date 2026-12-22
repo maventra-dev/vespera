@@ -780,6 +780,47 @@
       if (inGradient && !c.alphaExpr && c.a >= 0.25 && c.a < 0.98 && L <= 0.10 && C < 0.03) {
         return `rgba(0,0,0,${Number(clamp(1 - (1 - c.a) * 0.45, 0.68, 0.94).toFixed(3))})`;
       }
+      // Translucent tint fills (data bars, chips, 5-20% washes) keep their alpha but lose
+      // most of their authored weight once the backdrop flips from white to a dark surface:
+      // an 18%-alpha green score bar composites to rgb(26,50,35) on a rgb(32,33,34) card —
+      // a 0.045 Oklab L step at 1.17:1 — while on white it was a 0.090 step (measured from
+      // the kimovil comparison F12 dump). Per-colour conversion never sees the composite, so
+      // the veil thins out exactly as much as the backdrop darkens. Re-derive the stop's
+      // lightness so the composite over the dark surface carries the SAME Oklab L delta it
+      // carried over white. Hue and alpha stay authored, so stacking, translucency and
+      // gradient ramps keep working; only the density of the veil is rebuilt.
+      if (!c.alphaExpr && c.a >= 0.015 && c.a < 0.35 && L > tokens.elevL + 0.02) {
+        const dL = 1 - rgbToOklab(
+          c.a * c.r + (1 - c.a) * 255,
+          c.a * c.g + (1 - c.a) * 255,
+          c.a * c.b + (1 - c.a) * 255
+        )[0];
+        if (dL >= 0.03) {
+          const targetL = clamp(tokens.elevL + dL, 0, 0.60);
+          const curL = rgbToOklab(
+            c.a * c.r + (1 - c.a) * tokens.elevR,
+            c.a * c.g + (1 - c.a) * tokens.elevG,
+            c.a * c.b + (1 - c.a) * tokens.elevB
+          )[0];
+          // Idempotent: the compile pass and the guard pass both run over the same
+          // declaration, so a fill that already carries the weight must stay put.
+          if (curL >= targetL - 0.012) return null;
+          const veilC = Math.min(C, 0.16);
+          let lo = 0, hi = 0.97;
+          for (let i = 0; i < 10; i++) {
+            const mid = (lo + hi) * 0.5;
+            const [mr, mg, mb] = oklchToRgb(mid, veilC, hRad);
+            const cl = rgbToOklab(
+              c.a * mr + (1 - c.a) * tokens.elevR,
+              c.a * mg + (1 - c.a) * tokens.elevG,
+              c.a * mb + (1 - c.a) * tokens.elevB
+            )[0];
+            if (cl < targetL) lo = mid; else hi = mid;
+          }
+          const [r, g, b] = oklchToRgb(hi, veilC, hRad);
+          return formatRgb(r, g, b, c.a, null);
+        }
+      }
       // Preserve genuinely dark surfaces & rich brand buttons (#5d3ebc purple, #1d4ed8 blue, #1e293b dark).
       // L 0.64 is the cut: below it the colour is a button/chip and reads fine as-is, above it a
       // saturated fill is a page-wide slab (orange hero band, yellow ribbon) that must go dark.
