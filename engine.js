@@ -799,17 +799,21 @@
         return preserveCascade ? formatRgb(c.r, c.g, c.b, c.a, c.alphaExpr) : null;
       }
 
-      // Bright saturated fills (orange gradient band #f07d00, #facc15 yellow ribbon, #86efac lime pill)
-      // -> near-neutral dark tint. Low chroma on purpose: these slabs sit behind translucent
-      // surfaces, and a saturated dark orange turns the whole page brown once it is halved.
+      // Bright saturated fills (orange gradient band #f07d00, #facc15 yellow ribbon, #86efac lime pill).
       // Primary brand fills (#ff6000 Trendyol orange, #00e676 neon green) are NOT page slabs:
-      // keep vivid brand colors at their own lightness; page-wide washes (#f07d00 hero band,
-      // #facc15 ribbon, #ffff00 body wash) still flatten into dark tints. inGradient stops
-      // need an explicit emit (no preserve flag reaches this branch).
+      // keep vivid brand colors at their own lightness. Non-brand saturated fills used to be
+      // crushed to a near-neutral dark tint (C*0.075 at elevL+0.04): that erased data-viz
+      // fills entirely (a #22c55e score bar measured rgb(37,44,39) on a rgb(32,33,34) card,
+      // ~1.1:1 — silik/koyu leke). Same legibility bound as the gradient-brand branch below:
+      // when light ink cannot read the fill (lum > 0.183) darken IN-HUE into the legible band,
+      // otherwise pass the colour through verbatim. Hue survives, so bars/badges stay readable
+      // as data; white text on the darkened fill still clears ~4.5:1 (lum <= ~0.20 by construction).
+      // inGradient stops need an explicit emit (no preserve flag reaches this branch).
       if (C >= 0.105 && L >= 0.64) {
         const isBrandVivid = c.r >= 200 && c.r > c.g + 60 && c.g < 160 && c.b < 96;
         if (!isBrandVivid && (C <= 0.205 || L >= 0.80)) {
-          const [r, g, b] = oklchToRgb(clamp(tokens.elevL + 0.040, 0.22, 0.30), clamp(C * 0.075, 0.006, 0.018), hRad);
+          if (rgbToLum(c.r, c.g, c.b) <= 0.183) return formatRgb(c.r, c.g, c.b, c.a, c.alphaExpr);
+          const [r, g, b] = oklchToRgb(clamp(L * 0.66, 0.36, 0.52), Math.min(C, 0.20), hRad);
           return formatRgb(r, g, b, c.a, c.alphaExpr);
         }
         // Vivid brand gradient stops (#ff6000/#ff8a00 measured 2.36:1 under white text):
@@ -1621,6 +1625,12 @@
     let localVars = null;
     let declBgColorRaw = "";
     let declW = NaN, declH = NaN;
+    // Ink-bearing rule? opacity/blend neutralization exists to rescue TEXT composited at
+    // group opacity over the darkened backdrop. A rule that paints only a fill (background
+    // data bar, badge dot, scrim) carries no ink: forcing its opacity to 1 turned a
+    // translucent #22c55e bar (0.75) into a solid dark blotch and flattened scrims over
+    // photos. Mask rules paint their background as ink, so they count as ink-bearing.
+    let hasInkDecl = hasMask;
 
     for (let i = 0; i < decls.length; i++) {
       const d = decls[i];
@@ -1633,6 +1643,10 @@
         declW = parseFloat(d.v);
       } else if (d.p === "height") {
         declH = parseFloat(d.v);
+      } else if (d.p === "color" || d.p === "fill" || d.p === "stroke" || d.p === "stop-color" ||
+        d.p === "-webkit-text-fill-color" || d.p === "caret-color" ||
+        d.p === "text-decoration-color" || d.p === "accent-color") {
+        hasInkDecl = true;
       }
     }
 
@@ -1645,8 +1659,10 @@
       const imp = d.imp ? "!important" : "";
 
       // Blend/opacity neutralization for pseudo-decls captured in parseCompactCss (see there).
-      if (prop === "mix-blend-mode") { out.push("mix-blend-mode:normal!important"); continue; }
-      if (prop === "opacity") { out.push("opacity:1!important"); continue; }
+      // Ink-free rules (pure data fills/scrims) keep their authored opacity/blend: no text
+      // rides them, and neutralizing only destroys the paint (measured bar 0.75 -> solid).
+      if (prop === "mix-blend-mode") { if (hasInkDecl) out.push("mix-blend-mode:normal!important"); continue; }
+      if (prop === "opacity") { if (hasInkDecl) out.push("opacity:1!important"); continue; }
 
       // Custom property definition (`--foo: #fff` or scoped alias `--_bu-bg: var(--_bu-bg-selected)`)
       if (prop.charCodeAt(0) === 45 && prop.charCodeAt(1) === 45) {
